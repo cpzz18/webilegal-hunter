@@ -1,28 +1,51 @@
 # judol-hunter
 
-Tool Python untuk mengumpulkan dan memverifikasi kandidat situs ilegal yang menargetkan pengguna Indonesia, termasuk judi online, phishing, pinjol ilegal, dan situs resmi yang disusupi. Hasil verifikasi masuk ke dashboard dan file lokal untuk ditinjau sebelum ditindaklanjuti.
+Tool Python untuk mengumpulkan, memverifikasi, dan menyaring kandidat situs ilegal yang menargetkan pengguna di Indonesia (judi online, phishing, pinjol ilegal, dan situs `.id`/kampus/pemerintah yang disusupi). Hasil valid otomatis masuk ke console monitoring web dan tersimpan ke file lokal `data/ready_links.csv` serta `data/ready_links.txt`.
 
-## Fitur
+## Fitur Utama
 
-- Mengumpulkan kandidat dari URLScan, CertStream, seed manual, dan pivot IP.
-- Memverifikasi halaman dengan pemeriksaan lokal, lalu mengirim kandidat yang masih ambigu ke AI.
-- Mendukung beberapa model per provider. Model berikutnya hanya dicoba jika model sebelumnya gagal.
-- Menahan kandidat di `needs_ai` saat semua model AI gagal agar dapat dicoba lagi setelah provider pulih.
-- Menampilkan peringatan di dashboard untuk model gagal, cache file yang berubah dari luar aplikasi, dan Google Sheets yang perlu disinkronkan.
-- Menulis hasil ke `data/ready_links.csv` dan `data/ready_links.txt`. TXT diberi satu baris kosong setiap 20 tautan.
-- Memeriksa duplikat terhadap maksimal empat Google Sheets opsional.
+- **Collector Pasif Multi-Sumber:** Mengambil kandidat dari URLScan (query terkunci konteks Indonesia), pivot IP non-CDN, CertStream CT logs, seed manual, dan ekspansi bio-link aggregator (`heylink.me`, `heylink.id`, `linktr.ee`, `desty.page`, `sflink.ink`, dll.).
+- **Filter Ketat Wajib Indonesia (Hybrid 2-Lapis):** Situs yang memiliki sinyal bahasa/pembayaran/domain Indonesia eksplisit lolos cepat secara deterministik (Fast-Track), situs asing langsung ditolak, dan kandidat abu-abu/SPA diteruskan ke AI.
+- **One-Time Startup Cleanup:** Saat server dijalankan (`make dev` / `judol-hunter serve`), database dan file `ready_links.csv`/`ready_links.txt` otomatis diaudit 1 kali di awal untuk membuang link non-Indonesia lama dan mengoreksi kategori historis yang keliru.
+- **Multi-Model AI Failover:** Urutan otomatis `DeepSeek -> Gemini -> 9Router -> xAI Grok -> Groq`. Mendukung daftar model cadangan per provider (dipisah koma) dan menahan kandidat di `needs_ai` bila seluruh model sedang cooldown.
+- **Console Monitoring Real-Time:** Menampilkan funnel pipeline, kesehatan failover AI, yield per sumber, **Temuan terbaru** (`AI` / `Fast-Track`), **Copy 20 link berikutnya** + **Undo 20**, serta popup notifikasi di kanan atas bertimestamp **khusus saat model AI terkena limit (`HTTP 429`)**.
+- **Output Otomatis CSV & TXT + Cek Duplikat Sheets:** Menulis hasil valid ke `data/ready_links.csv` dan `data/ready_links.txt` (jeda 1 baris kosong setiap 20 tautan) serta mendukung sinkronisasi hingga 4 Google Sheets opsional.
 
-Provider AI dicoba sesuai urutan DeepSeek, Gemini, 9Router, xAI Grok, lalu Groq. Provider tanpa API key akan dilewati.
+## Arsitektur Singkat
 
-## Instalasi
+- `judol_hunter/domain/` — Kanonisasi URL, whitelist resmi/berita, deteksi target Indonesia, dan scoring HTML 1-pass.
+- `judol_hunter/storage/` — SQLite WAL (`repository.py`) dengan composite index + cache stats 2 detik, `cleanup.py`, dan sink file atomik (`csv_sink.py`).
+- `judol_hunter/services/` — Collector OSINT, HTTP verifier dengan DoH + session pooling, failover client AI, dan `WorkerCoordinator`.
+- `judol_hunter/api/` & `judol_hunter/web/` — Server FastAPI (`/api/*`, `/static/*`) dan frontend console (`index.html`, `styles.css`, `app.js`).
 
-Membutuhkan Python 3.11 atau lebih baru.
+## Instalasi & Pengaturan `.env`
+
+Membutuhkan **Python 3.11 atau lebih baru** (disarankan Python 3.12–3.14).
+
+### 1. Linux / macOS
 
 ```bash
 make install
 ```
 
-`make install` membuat virtualenv, memasang dependensi, dan menyalin `.env.example` ke `.env` jika file itu belum ada. Buat API key di dashboard provider yang ingin dipakai, lalu isi variabel yang sesuai di `.env`. Contohnya:
+Perintah di atas membuat `.venv`, memasang dependensi dari `pyproject.toml`, dan menyalin `.env.example` ke `.env` jika belum ada.
+
+### 2. Windows (PowerShell)
+
+Windows tidak membutuhkan `make`. Jalankan langsung di **PowerShell** dari folder root project:
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install --upgrade pip
+.venv\Scripts\pip.exe install -e ".[dev]"
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
+```
+
+*(Jika `py` launcher yang tersedia di Windows, gunakan `py -3 -m venv .venv`. Bila memakai aktivasi `.venv\Scripts\Activate.ps1` dan terkena blokir ExecutionPolicy, jalankan `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` sekali terlebih dahulu, atau panggil executable langsung lewat `.venv\Scripts\...` seperti contoh di bawah.)*
+
+### 3. Mengisi API Key di `.env`
+
+Buka file `.env`, lalu isi hanya provider AI yang digunakan (biarkan yang lain kosong):
 
 ```env
 DEEPSEEK_API_KEY=
@@ -32,51 +55,64 @@ GROK_API_KEY=
 GROQ_API_KEY=
 ```
 
-Isi hanya key provider yang digunakan; biarkan yang lain kosong. Nama model dan base URL (jika didukung) diatur dengan variabel berikut:
+Daftar variabel provider & model default:
 
-| Provider | API key | Model | Base URL opsional |
+| Provider | API Key | Variabel Model (pisah koma untuk failover) | Base URL Opsional |
 | --- | --- | --- | --- |
-| DeepSeek | `DEEPSEEK_API_KEY` | `DEEPSEEK_MODEL` | `DEEPSEEK_BASE_URL` |
-| Gemini | `GEMINI_API_KEY` | `GEMINI_MODEL` | — |
-| 9Router | `NINEROUTER_API_KEY` | `NINEROUTER_MODEL` | `NINEROUTER_BASE_URL` |
-| xAI Grok | `GROK_API_KEY` | `GROK_MODEL` | `GROK_BASE_URL` |
-| Groq | `GROQ_API_KEY` | `GROQ_MODEL` | — |
+| DeepSeek | `DEEPSEEK_API_KEY` | `DEEPSEEK_MODEL` (`deepseek-chat,deepseek-reasoner`) | `DEEPSEEK_BASE_URL` |
+| Gemini | `GEMINI_API_KEY` | `GEMINI_MODEL` (`gemini-3.5-flash-lite,gemini-flash-lite-latest,gemini-3.1-flash-lite`) | — |
+| 9Router | `NINEROUTER_API_KEY` | `NINEROUTER_MODEL` (`combo/free`) | `NINEROUTER_BASE_URL` |
+| xAI Grok | `GROK_API_KEY` | `GROK_MODEL` (`grok-3-mini`) | `GROK_BASE_URL` |
+| Groq | `GROQ_API_KEY` | `GROQ_MODEL` (`openai/gpt-oss-120b,qwen/qwen3.8-27b,openai/gpt-oss-20b`) | — |
 
-Pilih ID model yang tersedia di provider dan gunakan key dari provider yang sama. Grok (xAI) dan Groq adalah provider terpisah. Untuk memakai beberapa model sebagai cadangan, pisahkan ID model dengan koma, misalnya `GEMINI_MODEL=model-utama,model-cadangan`. Katalog model dan akses API dapat berbeda menurut akun.
+> **Keamanan:** Jangan pernah commit `.env` atau folder `data/` ke Git (keduanya sudah masuk `.gitignore`). Jika menjalankan dari ISP Indonesia yang memblokir situs judol via DNS/TrustPositif, pasang proxy SOCKS5/HTTP (misalnya Cloudflare WARP lokal) pada `HUNTER_PROXY_URL`.
 
-Jalankan pemeriksaan berikut sebelum menyalakan worker:
+## Cek AI & Menjalankan
+
+### Linux / macOS
 
 ```bash
+# Cek kesiapan model AI
 make check-ai
-```
 
-Perintah ini mengecek katalog `/models` dan mengirim prompt uji kecil ke setiap model yang dikonfigurasi. Hasilnya menunjukkan model yang siap dipakai, tidak tersedia, atau gagal autentikasi/koneksi. Jika tidak ada API key, tool tetap dapat berjalan dengan fallback lokal.
-
-Simpan key hanya di `.env`. File ini sudah diabaikan oleh Git; jangan commit atau membagikan API key. Jika key terlanjur terlihat di screenshot, chat, atau repositori, cabut key tersebut dan buat yang baru.
-
-## Menjalankan
-
-Jalankan server lokal dengan:
-
-```bash
+# Jalankan dashboard web (http://127.0.0.1:8080)
 make dev
+
+# Jalankan seluruh unit & API tests
+make test
 ```
 
-Buka <http://127.0.0.1:8080>. Target `dev` hanya menyalakan server. Tekan **Start Auto-Scraper** di dashboard untuk memulai worker dan collector.
-
-Perintah CLI lain:
+Perintah CLI tambahan di Linux/macOS:
 
 ```bash
 .venv/bin/judol-hunter scrape --certstream-seconds 60
 .venv/bin/judol-hunter verify
+.venv/bin/judol-hunter purge-non-id --dry-run
 .venv/bin/judol-hunter import daftar_url.txt
-.venv/bin/judol-hunter exclude link_teman.txt
+.venv/bin/judol-hunter exclude link_sudah_lapor.txt
 ```
 
-Database, CSV, dan TXT disimpan lokal di folder `data/` secara default. Lokasi file, port server, proxy, interval scraping, dan konfigurasi provider dapat diubah lewat `.env`; lihat `.env.example`.
+### Windows (PowerShell)
 
-## Pengujian
+```powershell
+# Cek kesiapan model AI
+.venv\Scripts\judol-hunter.exe check-ai
 
-```bash
-make test
+# Jalankan dashboard web (buka http://127.0.0.1:8080 di browser)
+.venv\Scripts\judol-hunter.exe serve
+
+# Jalankan seluruh unit & API tests
+.venv\Scripts\python.exe -m pytest -v
 ```
+
+Perintah CLI tambahan di Windows:
+
+```powershell
+.venv\Scripts\judol-hunter.exe scrape --certstream-seconds 60
+.venv\Scripts\judol-hunter.exe verify
+.venv\Scripts\judol-hunter.exe purge-non-id --dry-run
+.venv\Scripts\judol-hunter.exe import daftar_url.txt
+.venv\Scripts\judol-hunter.exe exclude link_sudah_lapor.txt
+```
+
+Setelah server berjalan, buka `http://127.0.0.1:8080` lalu klik **Start auto-scraper** untuk memulai penemuan & verifikasi otomatis. Hasil valid tersimpan di folder lokal `data/`.
