@@ -254,3 +254,59 @@ def test_startup_one_time_cleanup_purges_foreign_and_fixes_phishing_category(tmp
         assert second["skipped"] is True
     finally:
         repo.close()
+
+
+def test_coordinator_stops_recursive_snowball_and_reports_network_block_warning(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from judol_hunter.services import coordinator as coord_mod
+
+    repo = Repository(tmp_path / "coord.db")
+    sink = ReadyFileSink(tmp_path / "ready.csv")
+    cfg = Config(
+        db_path=tmp_path / "coord.db",
+        ready_csv_path=tmp_path / "ready.csv",
+        ready_txt_path=tmp_path / "ready.txt",
+        http_timeout=0.05,
+    )
+    try:
+        # 1. Existing snowball row must NEVER re-enqueue new snowball links when rejected_local/dead.
+        repo.insert_seeds([CandidateSeed(canonical=normalize_url("https://heylink.me/loop"), source="snowball")])
+        app = create_app(cfg, repo=repo, sink=sink)
+        coord = app.state.coordinator
+
+        async def fake_verify(cand):
+            return (
+                {
+                    "candidate_id": cand["id"],
+                    "status": "rejected_local",
+                    "category": "biolink",
+                    "heuristic_score": 0,
+                    "ai_confidence": 0.0,
+                    "priority_score": 0.0,
+                    "origin_ip": "",
+                    "judge_reason": "Bio-link aggregator; outlinks extracted as seeds",
+                    "final_url": cand["submit_url"],
+                    "http_status": 200,
+                    "page_title": "HeyLink",
+                    "matched_signals": [],
+                    "html_excerpt": "",
+                },
+                ["https://new-child-domain.cfd"],
+            )
+
+        monkeypatch.setattr(coord._verifier, "verify_candidate", fake_verify)
+        assert asyncio.run(coord.verify_once_batch(limit=5)) == 1
+        assert repo.count_discovered() == 0
+
+        # 2. Direct-mode >=75% network failures raise explicit diagnostic warning in /api/stats.
+        monkeypatch.setattr(coord_mod, "_SNOWBALL_BACKPRESSURE_LIMIT", 100)
+        for idx in range(20):
+            coord._record_telemetry({"status": "dead", "judge_reason": "ISP TrustPositif blockpage intercepted"})
+
+        with TestClient(app) as client:
+            stats = client.get("/api/stats").json()["data"]
+            assert stats["workers"]["verifier_telemetry"]["isp_blocked_total"] == 20
+            codes = {w["code"] for w in stats["warnings"]}
+            assert "VERIFIER_NETWORK_BLOCKED" in codes
+    finally:
+        repo.close()

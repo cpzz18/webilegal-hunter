@@ -360,7 +360,13 @@ async function refreshStats() {
       (bs.rejected_local || 0) + (bs.dead || 0) + (bs.excluded || 0);
     updateRate(csvCount);
 
-    $("worker-pill").textContent = `Verifier: ${w.verifier_running ? "ON" : "Off"}`;
+    const vt = w.verifier_telemetry || {};
+    const checkedTotal = Number(vt.checked_total || 0);
+    $("worker-pill").textContent = w.verifier_running
+      ? checkedTotal > 0
+        ? `Verifier: ON · ${checkedTotal} cek`
+        : "Verifier: ON"
+      : "Verifier: Off";
     $("worker-pill").className = `pill ${w.verifier_running ? "is-ok" : ""}`;
     $("collector-pill").textContent = `Auto-Scraper: ${w.collectors_running ? "ON" : "Off"}`;
     $("collector-pill").className = `pill ${w.collectors_running ? "is-ok" : ""}`;

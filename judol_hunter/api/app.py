@@ -77,6 +77,7 @@ def create_app(
         proxy_url=config.proxy_url,
         timeout_seconds=config.http_timeout,
         has_ai=bool(config.ai_providers),
+        max_clients=max(32, config.verifier_concurrency),
     )
     ai_judge = MultiProviderAIJudge(config.ai_providers)
     coordinator = WorkerCoordinator(config, db_repo, verifier, ai_judge, file_sink)
@@ -146,16 +147,17 @@ def create_app(
     @app.get("/readyz")
     async def readyz() -> JSONResponse:
         try:
-            db_repo.get_stats()
+            await asyncio.to_thread(db_repo.get_stats)
             return JSONResponse({"status": "ready"})
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"DB unavailable: {exc}") from exc
 
     @app.get("/api/stats")
     async def get_stats() -> dict[str, Any]:
+        stats_data = await asyncio.to_thread(db_repo.get_stats)
         return _envelope(
             {
-                "stats": db_repo.get_stats(),
+                "stats": stats_data,
                 "workers": coordinator.status(),
                 "ai_providers": ai_judge.status_snapshot(),
                 "warnings": coordinator.warnings(),
@@ -189,9 +191,14 @@ def create_app(
 
     @app.get("/api/results")
     async def list_results(limit: int = 120, category: str = "", source: str = "", sort: str = "priority") -> dict[str, Any]:
-        return _envelope(
-            {"items": db_repo.list_ready_candidates(limit=limit, category=category, source=source, sort=sort)}
+        items = await asyncio.to_thread(
+            db_repo.list_ready_candidates,
+            limit=limit,
+            category=category,
+            source=source,
+            sort=sort,
         )
+        return _envelope({"items": items})
 
     @app.delete("/api/results/{candidate_id}")
     async def reject_result(candidate_id: int) -> dict[str, Any]:

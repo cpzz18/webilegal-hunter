@@ -28,6 +28,12 @@ def _configure_logging() -> None:
     )
 
 
+def _configure_windows_event_loop() -> None:
+    """Use SelectorEventLoop on Windows so curl_cffi avoids Proactor selector-thread stalls."""
+    if sys.platform == "win32" and hasattr(asyncio, "WindowsSelectorEventLoopPolicy"):
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+
 def _build_coordinator(cfg):
     repo = Repository(cfg.db_path)
     sink = ReadyFileSink(cfg.ready_csv_path, cfg.ready_txt_path)
@@ -35,6 +41,7 @@ def _build_coordinator(cfg):
         proxy_url=cfg.proxy_url,
         timeout_seconds=cfg.http_timeout,
         has_ai=bool(cfg.ai_providers),
+        max_clients=max(32, cfg.verifier_concurrency),
     )
     ai_judge = MultiProviderAIJudge(cfg.ai_providers)
     coord = WorkerCoordinator(cfg, repo, verifier, ai_judge, sink)
@@ -114,6 +121,7 @@ async def _cmd_check_ai(cfg) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     _configure_logging()
+    _configure_windows_event_loop()
     parser = argparse.ArgumentParser(prog="judol-hunter", description="Website threat discovery and verification")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -142,6 +150,11 @@ def main(argv: list[str] | None = None) -> int:
     p_purge = sub.add_parser("purge-non-id", help="Audit & bersihkan link non-Indonesia pada antrean siap submit")
     p_purge.add_argument("--dry-run", action="store_true", help="Tampilkan daftar link tanpa mengubah database/CSV")
     p_purge.add_argument("--force", action="store_true", help="Jalankan ulang meski cleanup startup sudah pernah berjalan")
+
+    p_prune = sub.add_parser("prune-snowball", help="Pangkas backlog antrean snowball pada status discovered secara aman")
+    p_prune.add_argument("--dry-run", action="store_true", help="Tampilkan jumlah baris snowball yang akan dipangkas tanpa mengubah DB")
+    p_prune.add_argument("--max-per-domain", type=int, default=1, help="Sisakan maksimal N kandidat snowball per root domain (default: 1)")
+    p_prune.add_argument("--all-snowball", action="store_true", help="Hapus seluruh antrean discovered dari sumber snowball")
 
     args = parser.parse_args(argv)
     cfg = load_config()
@@ -209,6 +222,24 @@ def main(argv: list[str] | None = None) -> int:
             )
             for item in res.get("removed_urls", [])[:30]:
                 print(f"  - {item['url']} | {item['title']} ({item['reason']})")
+            return 0
+        finally:
+            repo.close()
+
+    if args.command == "prune-snowball":
+        repo = Repository(cfg.db_path)
+        try:
+            res = repo.prune_snowball_backlog(
+                max_per_domain=args.max_per_domain,
+                all_snowball=args.all_snowball,
+                dry_run=args.dry_run,
+            )
+            print(
+                f"Prune snowball (dry_run={args.dry_run}, all_snowball={args.all_snowball}): "
+                f"total_snowball_discovered={res['total_snowball_discovered']}, "
+                f"would_remove={res['would_remove']}, removed={res['removed']}, "
+                f"remaining_discovered={res['remaining_discovered']}"
+            )
             return 0
         finally:
             repo.close()

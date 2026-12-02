@@ -25,6 +25,7 @@ from judol_hunter.storage.repository import Repository, VerificationRecord, utc_
 
 logger = logging.getLogger("judol_hunter.coordinator")
 _SETTINGS_SHEETS_KEY = "optional_sheet_urls"
+_SNOWBALL_BACKPRESSURE_LIMIT = 20_000
 
 
 class WorkerCoordinator:
@@ -53,6 +54,20 @@ class WorkerCoordinator:
         self._last_sheet_sync_at: float | None = None
         self._last_sheet_error_at: float | None = None
         self._started_at = time.time()
+        self._telemetry: dict[str, Any] = {
+            "checked_total": 0,
+            "queued_total": 0,
+            "needs_ai_total": 0,
+            "dead_total": 0,
+            "rejected_total": 0,
+            "biolink_total": 0,
+            "isp_blocked_total": 0,
+            "timeout_total": 0,
+            "dns_failed_total": 0,
+            "last_batch_at": None,
+            "last_batch_size": 0,
+            "last_batch_duration_s": 0.0,
+        }
 
     def notifications(self) -> list[dict[str, Any]]:
         """Return newest AI rate-limit events with timestamps."""
@@ -89,6 +104,7 @@ class WorkerCoordinator:
             "csv_count": self._sink.count(),
             "csv_path": str(self._sink.csv_path),
             "txt_path": str(self._sink.txt_path),
+            "verifier_telemetry": dict(self._telemetry),
         }
 
     async def sync_sheets_if_configured(self) -> dict[str, Any]:
@@ -143,6 +159,25 @@ class WorkerCoordinator:
                         "message": message,
                         "age_seconds": age,
                         "timestamp": reference,
+                    }
+                )
+        checked = int(self._telemetry["checked_total"])
+        if not self._cfg.proxy_url and checked >= 20:
+            isp_cnt = int(self._telemetry["isp_blocked_total"])
+            to_cnt = int(self._telemetry["timeout_total"])
+            dns_cnt = int(self._telemetry["dns_failed_total"])
+            blocked_cnt = isp_cnt + to_cnt + dns_cnt
+            if (blocked_cnt / checked) >= 0.75:
+                warnings.append(
+                    {
+                        "level": "warning",
+                        "code": "VERIFIER_NETWORK_BLOCKED",
+                        "message": (
+                            f"Verifier gagal pada {blocked_cnt}/{checked} URL di jaringan langsung "
+                            f"(TrustPositif: {isp_cnt}, Timeout: {to_cnt}, DNS: {dns_cnt}); "
+                            "nyalakan Cloudflare WARP atau isi HUNTER_PROXY_URL."
+                        ),
+                        "timestamp": self._telemetry["last_batch_at"] or time.time(),
                     }
                 )
         return warnings
@@ -207,55 +242,134 @@ class WorkerCoordinator:
         self.last_collector_run = summary
         return summary
 
+    def _record_telemetry(self, rec_dict: dict[str, Any]) -> None:
+        self._telemetry["checked_total"] += 1
+        status = str(rec_dict.get("status") or "")
+        reason = str(rec_dict.get("judge_reason") or "").lower()
+        if status == "queued":
+            self._telemetry["queued_total"] += 1
+        elif status == "needs_ai":
+            self._telemetry["needs_ai_total"] += 1
+        elif status == "rejected_local":
+            self._telemetry["rejected_total"] += 1
+            if "bio-link" in reason:
+                self._telemetry["biolink_total"] += 1
+        elif status == "dead":
+            self._telemetry["dead_total"] += 1
+            if "trustpositif" in reason or "blockpage" in reason:
+                self._telemetry["isp_blocked_total"] += 1
+            elif "timeout" in reason or "timed out" in reason:
+                self._telemetry["timeout_total"] += 1
+            elif "nxdomain" in reason or "could not resolve" in reason or "dnserror" in reason:
+                self._telemetry["dns_failed_total"] += 1
+
     async def verify_once_batch(self, limit: int | None = None) -> int:
         batch_limit = limit or self._cfg.verifier_concurrency
-        pending = self._repo.fetch_pending_verification(limit=batch_limit)
+        pending = await asyncio.to_thread(self._repo.fetch_pending_verification, batch_limit)
         if not pending:
             return 0
 
+        batch_started = time.monotonic()
+        discovered_backlog = await asyncio.to_thread(self._repo.count_discovered)
+        allow_snowball = discovered_backlog < _SNOWBALL_BACKPRESSURE_LIMIT
+        per_url_timeout = max(15.0, float(self._cfg.http_timeout) * 2.5 + 8.0)
         sem = asyncio.Semaphore(self._cfg.verifier_concurrency)
 
         async def _worker(cand: dict[str, Any]) -> None:
             async with sem:
                 try:
                     if self._sink.has_key(cand["canonical_key"]):
-                        self._repo.exclude_urls([normalize_url(cand["submit_url"])])
+                        await asyncio.to_thread(self._repo.exclude_urls, [normalize_url(cand["submit_url"])])
                         return
 
-                    rec_dict, outlinks = await self._verifier.verify_candidate(cand)
-                    self._repo.save_verification(VerificationRecord(**rec_dict))
+                    try:
+                        rec_dict, outlinks = await asyncio.wait_for(
+                            self._verifier.verify_candidate(cand),
+                            timeout=per_url_timeout,
+                        )
+                    except asyncio.TimeoutError:
+                        rec_dict = {
+                            "candidate_id": cand["id"],
+                            "status": "dead",
+                            "category": "unknown",
+                            "heuristic_score": 0,
+                            "ai_confidence": 0.0,
+                            "priority_score": 0.0,
+                            "origin_ip": "",
+                            "judge_reason": f"Verifier timeout exceeded ({per_url_timeout:.0f}s)",
+                            "final_url": cand["submit_url"],
+                            "http_status": 0,
+                            "page_title": "",
+                            "matched_signals": [],
+                            "html_excerpt": "",
+                        }
+                        outlinks = []
+                    except Exception as verify_exc:
+                        logger.warning("Verifier error on %s: %s", cand.get("canonical_key"), verify_exc)
+                        rec_dict = {
+                            "candidate_id": cand["id"],
+                            "status": "dead",
+                            "category": "unknown",
+                            "heuristic_score": 0,
+                            "ai_confidence": 0.0,
+                            "priority_score": 0.0,
+                            "origin_ip": "",
+                            "judge_reason": f"Verifier error: {type(verify_exc).__name__}",
+                            "final_url": cand["submit_url"],
+                            "http_status": 0,
+                            "page_title": "",
+                            "matched_signals": [],
+                            "html_excerpt": "",
+                        }
+                        outlinks = []
+
+                    await asyncio.to_thread(self._repo.save_verification, VerificationRecord(**rec_dict))
+                    self._record_telemetry(rec_dict)
 
                     if rec_dict["status"] == "queued":
                         origin_ip = rec_dict.get("origin_ip") or ""
                         if origin_ip and origin_ip not in self._recent_pivot_ips:
                             self._recent_pivot_ips.append(origin_ip)
-                        self._sink.append_if_new(
-                            submit_url=cand["submit_url"],
-                            canonical_key=cand["canonical_key"],
-                            category=rec_dict["category"],
-                            score=int(rec_dict["heuristic_score"]),
-                            source=cand["source"],
-                            title=rec_dict.get("page_title") or "",
+                        await asyncio.to_thread(
+                            self._sink.append_if_new,
+                            cand["submit_url"],
+                            cand["canonical_key"],
+                            rec_dict["category"],
+                            int(rec_dict["heuristic_score"]),
+                            cand["source"],
+                            rec_dict.get("page_title") or "",
                         )
 
-                    if outlinks:
-                        ingest_raw_urls(
+                    can_follow_snowball = allow_snowball and not (
+                        cand.get("source") == "snowball" and rec_dict["status"] != "queued"
+                    )
+                    if outlinks and can_follow_snowball:
+                        await asyncio.to_thread(
+                            ingest_raw_urls,
                             self._repo,
-                            outlinks,
-                            source="snowball",
-                            source_detail=cand["canonical_key"],
-                            parent_id=cand["id"],
-                            priority_boost=8.0,
+                            outlinks[:15],
+                            "snowball",
+                            cand["canonical_key"],
+                            cand["id"],
+                            1.0,
                         )
                 except Exception as exc:
                     logger.exception("Unhandled error verifying %s: %s", cand.get("canonical_key"), exc)
 
         await asyncio.gather(*(_worker(c) for c in pending))
+        self._telemetry["last_batch_at"] = time.time()
+        self._telemetry["last_batch_size"] = len(pending)
+        self._telemetry["last_batch_duration_s"] = round(time.monotonic() - batch_started, 2)
         return len(pending)
 
     async def _verify_loop(self, stop_event: asyncio.Event) -> None:
+        last_stuck_reset = time.monotonic()
         while not stop_event.is_set():
             try:
+                now = time.monotonic()
+                if now - last_stuck_reset >= 60.0:
+                    await asyncio.to_thread(self._repo.reset_stuck_verifying, 3)
+                    last_stuck_reset = now
                 processed = await self.verify_once_batch()
                 if processed == 0:
                     await asyncio.wait_for(stop_event.wait(), timeout=2.0)
