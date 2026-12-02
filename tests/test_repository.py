@@ -88,3 +88,27 @@ def test_origin_ip_pivots_preserved_without_evidence_rows(tmp_path: Path) -> Non
         assert repo.get_candidate_ips_for_pivot() == ["103.55.66.77"]
     finally:
         repo.close()
+
+
+def test_stats_cache_invalidates_post_commit_and_indexes_avoid_temp_btree(tmp_path: Path) -> None:
+    repo = Repository(tmp_path / "perf.db")
+    try:
+        s1 = repo.get_stats()
+        s2 = repo.get_stats()
+        assert s1 is s2  # served from 2s TTL in-memory cache
+
+        repo.insert_seeds([_make_seed("cepat88.cfd")])
+        s3 = repo.get_stats()
+        assert s3 is not s1  # invalidated automatically post-commit
+        assert s3["total_candidates"] == 1
+
+        with repo._read_conn() as conn:
+            p_latest = conn.execute(
+                "EXPLAIN QUERY PLAN SELECT id FROM candidates WHERE status = 'queued' ORDER BY verified_at DESC, id DESC LIMIT 8"
+            ).fetchall()
+            p_ai = conn.execute(
+                "EXPLAIN QUERY PLAN SELECT id FROM candidates WHERE status = 'needs_ai' ORDER BY updated_at ASC, heuristic_score DESC, id ASC LIMIT 10"
+            ).fetchall()
+        assert not any("TEMP B-TREE" in str(dict(r)) for r in [*p_latest, *p_ai])
+    finally:
+        repo.close()
