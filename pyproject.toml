@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "judol-hunter"
+version = "0.1.0"
+description = "Open-source tool for discovering and verifying illegal websites and phishing threats"
+requires-python = ">=3.11"
+dependencies = [
+    "curl-cffi>=0.14.0",
+    "fastapi>=0.115.0",
+    "httpx>=0.28.0",
+    "selectolax>=0.3.28",
+    "tldextract>=5.1.0",
+    "uvicorn>=0.34.0",
+    "websockets>=14.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "httpx2>=2.0"]
+
+[project.scripts]
+judol-hunter = "judol_hunter.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["judol_hunter*"]
+
+[tool.setuptools.package-data]
+judol_hunter = ["web/*.html"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"
