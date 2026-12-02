@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from judol_hunter.canonical import normalize_url
 from judol_hunter.verifier import (
+    detect_non_indonesia_stored_row,
     extract_client_redirect,
     extract_page_content,
+    is_misclassified_judol_as_phishing,
     normalize_obfuscated_text,
     score_page,
 )
@@ -203,3 +205,87 @@ def test_new_keywords_reject_benign_lookalikes_and_cf_challenge() -> None:
         cf_canon.root_domain,
     )
     assert score_page(cf_canon, cf_canon.submit_url, 403, cf_parsed).status == "dead"
+
+    bio_canon = normalize_url("https://heylink.id/Sasuke")
+    bio_parsed = extract_page_content(
+        '<html><head><title>HeyLink</title></head><body><a href="https://target88.cfd">Masuk</a></body></html>',
+        bio_canon.submit_url,
+        bio_canon.root_domain,
+    )
+    bio_res = score_page(bio_canon, bio_canon.submit_url, 200, bio_parsed)
+    assert bio_res.status == "biolink"
+    assert bio_res.discovered_links == ["https://target88.cfd"]
+
+
+def test_rejects_foreign_casino_sites_and_blocks_english_only_fast_track() -> None:
+    foreign_samples = (
+        (
+            "https://giris-resmi-sweetbonanza.ink",
+            '<html lang="tr"><head><title>Sweet Bonanza Slot Rehberi Sweet Bonanza Oyna Türkiye</title></head><body><p>Pragmatic Play Sweet Bonanza deneme bonusu oyna.</p></body></html>',
+        ),
+        (
+            "https://abc789.app",
+            '<html lang="vi"><head><title>abc789 đăng ký game slot nhận ưu đãi hội viên tại Việt Nam</title></head><body><p>Nhà cái nổ hũ Sweet Bonanza Pragmatic Play.</p></body></html>',
+        ),
+        (
+            "https://sweetbonanza-hongkong.com",
+            '<html lang="zh-HK"><head><title>Sweet Bonanza Slot 評測 2026：玩法、RTP 同香港邊度玩一文睇晒</title></head><body><p>Pragmatic Play 娛樂城 博彩.</p></body></html>',
+        ),
+        (
+            "https://sweetbonanza-argentina.ink",
+            '<html lang="es"><head><title>Sweet Bonanza Argentina — Demo, Reglas y Funciones</title></head><body><p>Tragamonedas Pragmatic Play Sweet Bonanza apuestas Argentina.</p></body></html>',
+        ),
+        (
+            "https://88vipabc8.xyz",
+            '<html lang="en"><head><title>ABC8: Safest Online Betting Platform in Philippines | Slots</title></head><body><p>Pragmatic Play Sweet Bonanza GCash online casino free spins.</p></body></html>',
+        ),
+    )
+    for url, html in foreign_samples:
+        canon = normalize_url(url)
+        parsed = extract_page_content(html, canon.submit_url, canon.root_domain)
+        analysis = score_page(canon, canon.submit_url, 200, parsed, has_ai=True)
+        assert analysis.status == "rejected_local", f"Expected rejected_local for {url}, got {analysis}"
+        assert detect_non_indonesia_stored_row(canon.submit_url, canon.root_domain, parsed["title"]) is not None
+
+    # English-only ambiguous global slot page must never fast-track without Indonesian targeting.
+    ambig_canon = normalize_url("https://global-slots-demo.com")
+    ambig_html = '<html lang="en"><head><title>Pragmatic Play - Sweet Bonanza &amp; Gates of Olympus</title></head><body><p>Play PG Soft and Sweet Bonanza 24/7.</p></body></html>'
+    ambig_parsed = extract_page_content(ambig_html, ambig_canon.submit_url, ambig_canon.root_domain)
+    ambig_ai = score_page(ambig_canon, ambig_canon.submit_url, 200, ambig_parsed, has_ai=True)
+    assert ambig_ai.status == "needs_ai"
+    assert score_page(ambig_canon, ambig_canon.submit_url, 200, ambig_parsed, has_ai=False).status == "rejected_local"
+
+    # Stored row helper must preserve Indonesian sites even with decorative CJK or HK/Thailand togel terms.
+    assert detect_non_indonesia_stored_row(
+        "https://rremaillogin-test.pages.dev",
+        "pages.dev",
+        "TUKUL77 Situs Resmi Slot | 官方网站 Gacor Online Hari Ini",
+    ) is None
+    assert detect_non_indonesia_stored_row(
+        "https://data.hongkong-0728.com",
+        "hongkong-0728.com",
+        "Togel Hongkong 2026: Keluaran HK Hari Ini",
+    ) is None
+
+
+def test_judol_site_with_bank_mentions_and_password_form_keeps_judol_category() -> None:
+    html = """
+    <html lang="id">
+      <head><title>BALADEWA69 | merupakan situs judi selot gacor online terbaik &amp; terpercaya</title></head>
+      <body>
+        <h1>Situs Slot Gacor Pragmatic Play &amp; Togel Online Resmi</h1>
+        <p>Daftar sekarang dan klaim dana bonus new member via Bank BRI dan DANA Kaget atau QRIS.</p>
+        <form>
+          <input type="text" name="username" />
+          <input type="password" name="password" placeholder="Masukkan kata sandi" />
+        </form>
+      </body>
+    </html>
+    """
+    canon = normalize_url("https://bigtoto777.com")
+    parsed = extract_page_content(html, canon.submit_url, canon.root_domain)
+    analysis = score_page(canon, canon.submit_url, 200, parsed, has_ai=True)
+    assert analysis.status == "queued"
+    assert analysis.category == "judol"
+    assert is_misclassified_judol_as_phishing("https://bigtoto777.com", parsed["title"]) is True
+    assert is_misclassified_judol_as_phishing("https://tarif-brimo-resmi.cfd", "BRImo - Perubahan Tarif Transaksi Bank BRI") is False
