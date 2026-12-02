@@ -20,6 +20,12 @@ from judol_hunter.domain.scoring import (
 from judol_hunter.domain.whitelist import first_non_cdn_ip, is_protected_official
 
 
+_DOH_ENDPOINTS: tuple[str, ...] = (
+    "https://1.1.1.1/dns-query",
+    "https://dns.google/resolve",
+)
+
+
 def _is_public_ip(ip_str: str) -> bool:
     try:
         ip_obj = ipaddress.ip_address(ip_str)
@@ -35,9 +41,13 @@ def _is_public_ip(ip_str: str) -> bool:
     )
 
 
-async def _fetch_doh_with_client(client: httpx.AsyncClient, hostname: str) -> list[str]:
+async def _fetch_doh_with_client(
+    client: httpx.AsyncClient,
+    hostname: str,
+    endpoint: str = _DOH_ENDPOINTS[0],
+) -> list[str]:
     resp = await client.get(
-        "https://1.1.1.1/dns-query",
+        endpoint,
         params={"name": hostname, "type": "A"},
         headers={"accept": "application/dns-json"},
     )
@@ -52,22 +62,42 @@ async def _fetch_doh_with_client(client: httpx.AsyncClient, hostname: str) -> li
     return ips[:5]
 
 
+async def resolve_doh_with_endpoint(
+    hostname: str,
+    proxy_url: str = "",
+    client: httpx.AsyncClient | None = None,
+) -> tuple[list[str], str]:
+    """Resolve A records over Cloudflare/Google DoH and return resolved IPs plus winning DoH URL."""
+    async def _probe(c: httpx.AsyncClient) -> tuple[list[str], str]:
+        for endpoint in _DOH_ENDPOINTS:
+            try:
+                ips = await _fetch_doh_with_client(c, hostname, endpoint=endpoint)
+                if ips:
+                    return ips, endpoint
+            except Exception:
+                continue
+        return [], ""
+
+    try:
+        if client is not None:
+            return await _probe(client)
+        kwargs: dict[str, Any] = {"timeout": 5.0}
+        if proxy_url:
+            kwargs["proxy"] = proxy_url
+        async with httpx.AsyncClient(**kwargs) as temp_client:
+            return await _probe(temp_client)
+    except Exception:
+        return [], ""
+
+
 async def resolve_doh_ips(
     hostname: str,
     proxy_url: str = "",
     client: httpx.AsyncClient | None = None,
 ) -> list[str]:
-    """Resolve A records over Cloudflare DoH so ISP DNS blocking never hides live servers."""
-    try:
-        if client is not None:
-            return await _fetch_doh_with_client(client, hostname)
-        kwargs: dict[str, Any] = {"timeout": 5.0}
-        if proxy_url:
-            kwargs["proxy"] = proxy_url
-        async with httpx.AsyncClient(**kwargs) as temp_client:
-            return await _fetch_doh_with_client(temp_client, hostname)
-    except Exception:
-        return []
+    """Resolve A records over Cloudflare/Google DoH so ISP DNS blocking never hides live servers."""
+    ips, _ = await resolve_doh_with_endpoint(hostname, proxy_url=proxy_url, client=client)
+    return ips
 
 
 def _empty_record(
@@ -101,10 +131,17 @@ class WebVerifier:
 
     MAX_BODY_BYTES = 262_144
 
-    def __init__(self, proxy_url: str = "", timeout_seconds: float = 10.0, has_ai: bool = True) -> None:
+    def __init__(
+        self,
+        proxy_url: str = "",
+        timeout_seconds: float = 10.0,
+        has_ai: bool = True,
+        max_clients: int = 32,
+    ) -> None:
         self._proxy_url = proxy_url.strip()
         self._timeout = timeout_seconds
         self._has_ai = has_ai
+        self._max_clients = max(16, int(max_clients))
         self._doh_client: httpx.AsyncClient | None = None
         self._doh_loop: asyncio.AbstractEventLoop | None = None
         self._curl_session: curl_requests.AsyncSession | None = None
@@ -115,7 +152,7 @@ class WebVerifier:
         if self._doh_client is None or self._doh_loop is not loop:
             kwargs: dict[str, Any] = {
                 "timeout": 5.0,
-                "limits": httpx.Limits(max_connections=32, max_keepalive_connections=16),
+                "limits": httpx.Limits(max_connections=48, max_keepalive_connections=16),
             }
             if self._proxy_url:
                 kwargs["proxy"] = self._proxy_url
@@ -131,6 +168,7 @@ class WebVerifier:
                 impersonate="chrome",
                 timeout=self._timeout,
                 proxies=proxies,
+                max_clients=self._max_clients,
                 max_redirects=5,
                 verify=True,
             )
@@ -165,7 +203,11 @@ class WebVerifier:
             return _empty_record(cid, "rejected_local", "Protected official/news domain", category="benign", final_url=candidate["submit_url"]), []
 
         host = canon.submit_url.split("://", 1)[1].split("/", 1)[0]
-        doh_ips = await resolve_doh_ips(host, self._proxy_url, client=self._get_doh_client())
+        doh_ips, doh_endpoint = await resolve_doh_with_endpoint(
+            host,
+            self._proxy_url,
+            client=self._get_doh_client(),
+        )
         if not doh_ips and not self._proxy_url:
             try:
                 local_infos = await asyncio.to_thread(socket.getaddrinfo, host, 443, type=socket.SOCK_STREAM)
@@ -177,7 +219,8 @@ class WebVerifier:
             return _empty_record(cid, "dead", "DNS NXDOMAIN or private IP blocked"), []
 
         origin_ip = first_non_cdn_ip(doh_ips)
-        fetch_res = await self._fetch_with_unwrap(canon.submit_url)
+        active_doh_url = "" if self._proxy_url else doh_endpoint
+        fetch_res = await self._fetch_with_unwrap(canon.submit_url, doh_url=active_doh_url)
         if fetch_res["error"]:
             return _empty_record(
                 cid,
@@ -219,7 +262,7 @@ class WebVerifier:
             list(dict.fromkeys(analysis.discovered_links)),
         )
 
-    async def _fetch_with_unwrap(self, start_url: str) -> dict[str, Any]:
+    async def _fetch_with_unwrap(self, start_url: str, doh_url: str = "") -> dict[str, Any]:
         current_url = start_url
         http_status = 0
         html = ""
@@ -227,10 +270,13 @@ class WebVerifier:
             "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
         }
         session = self._get_curl_session()
+        req_kwargs: dict[str, Any] = {"headers": headers, "stream": True}
+        if doh_url:
+            req_kwargs["doh_url"] = doh_url
 
         try:
             for _ in range(3):
-                resp = await session.get(current_url, headers=headers, stream=True)
+                resp = await session.get(current_url, **req_kwargs)
                 http_status = int(resp.status_code)
                 current_url = str(resp.url)
                 chunks: list[bytes] = []

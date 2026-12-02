@@ -289,3 +289,91 @@ def test_judol_site_with_bank_mentions_and_password_form_keeps_judol_category() 
     assert analysis.category == "judol"
     assert is_misclassified_judol_as_phishing("https://bigtoto777.com", parsed["title"]) is True
     assert is_misclassified_judol_as_phishing("https://tarif-brimo-resmi.cfd", "BRImo - Perubahan Tarif Transaksi Bank BRI") is False
+
+
+def test_outlink_extraction_blocks_biolink_loops_utility_paths_and_same_domain() -> None:
+    bio_html = """
+    <html>
+      <head><title>HeyLink</title></head>
+      <body>
+        <a href="https://heylink.me/other-page">Loop Same Host</a>
+        <a href="https://linktr.ee/other-aggregator">Loop Other Bio</a>
+        <a href="https://vendor.xyz/privacy-policy">Legal</a>
+        <a href="https://gacor1.cfd/terms">Utility Path</a>
+        <a href="https://gacor-real.cfd/login">Target Valid 1</a>
+        <a href="https://gacor-real.cfd/daftar">Duplicate Root</a>
+        <a href="https://komdigi.go.id">Protected Official</a>
+      </body>
+    </html>
+    """
+    bio_canon = normalize_url("https://heylink.me/promo88")
+    bio_parsed = extract_page_content(bio_html, bio_canon.submit_url, bio_canon.root_domain)
+    assert bio_parsed["outlinks"] == [
+        "https://vendor.xyz/privacy-policy",
+        "https://gacor-real.cfd/login",
+    ]
+
+    site_html = """
+    <html>
+      <head><title>TARUHAN77 - Situs Slot Gacor</title></head>
+      <body>
+        <a href="https://taruhan77.cfd/desktop/crash-game">Login</a>
+        <a href="https://taruhan77.cfd/desktop/sport">Daftar</a>
+        <a href="https://mirror-taruhan77.xyz/">Link Alternatif</a>
+      </body>
+    </html>
+    """
+    site_canon = normalize_url("https://taruhan77.cfd")
+    site_parsed = extract_page_content(site_html, site_canon.submit_url, site_canon.root_domain)
+    assert site_parsed["outlinks"] == ["https://mirror-taruhan77.xyz/"]
+
+
+def test_doh_fallback_google_and_curl_cffi_passes_doh_url_in_direct_mode(monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from judol_hunter.services import verifier as verifier_mod
+
+    called_doh: list[str] = []
+
+    class FakeDohClient:
+        async def get(self, endpoint: str, params=None, headers=None):
+            called_doh.append(endpoint)
+            if "1.1.1.1" in endpoint:
+                return SimpleNamespace(status_code=503, json=lambda: {})
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {"Answer": [{"type": 1, "data": "104.21.10.20"}]},
+            )
+
+    class FakeResp:
+        status_code = 200
+        url = "https://slotbaru88.cfd/"
+
+        async def aiter_content(self):
+            yield b"<html lang='id'><head><title>SLOTBARU88 - Situs Slot Gacor</title></head><body>Deposit QRIS DANA maxwin</body></html>"
+
+        async def aclose(self):
+            return None
+
+    curl_calls: list[dict[str, object]] = []
+
+    class FakeSession:
+        async def get(self, url: str, **kwargs):
+            curl_calls.append({"url": url, **kwargs})
+            return FakeResp()
+
+        async def close(self):
+            return None
+
+    async def _run():
+        v = verifier_mod.WebVerifier(proxy_url="", has_ai=False)
+        monkeypatch.setattr(v, "_get_doh_client", lambda: FakeDohClient())
+        monkeypatch.setattr(v, "_get_curl_session", lambda: FakeSession())
+        rec, _ = await v.verify_candidate(
+            {"id": 1, "canonical_key": "slotbaru88.cfd", "submit_url": "https://slotbaru88.cfd", "source": "urlscan", "priority_score": 10.0}
+        )
+        assert rec["status"] == "queued"
+        assert called_doh == ["https://1.1.1.1/dns-query", "https://dns.google/resolve"]
+        assert curl_calls[0]["doh_url"] == "https://dns.google/resolve"
+
+    asyncio.run(_run())

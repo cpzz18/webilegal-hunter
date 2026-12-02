@@ -9,7 +9,7 @@ from judol_hunter.domain.scoring import (
     normalize_obfuscated_text,
     score_page,
 )
-from judol_hunter.services.verifier import WebVerifier, resolve_doh_ips
+from judol_hunter.services.verifier import WebVerifier, resolve_doh_ips, resolve_doh_with_endpoint
 
 __all__ = [
     "ScoreAnalysis",
@@ -20,5 +20,6 @@ __all__ = [
     "is_misclassified_judol_as_phishing",
     "normalize_obfuscated_text",
     "resolve_doh_ips",
+    "resolve_doh_with_endpoint",
     "score_page",
 ]

@@ -6,11 +6,11 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
-from judol_hunter.domain.canonical import CanonicalResult
+from judol_hunter.domain.canonical import CanonicalResult, normalize_url
 from judol_hunter.domain.whitelist import (
     count_news_signals,
     is_biolink_aggregator,
@@ -203,6 +203,24 @@ _FOREIGN_SCRIPT_CHAR_RE = re.compile(
 )
 
 _ALLOWED_HTML_LANGS = frozenset({"", "id", "in", "en"})
+_SHARED_AMP_HOSTS = frozenset({"pages.dev", "workers.dev", "netlify.app", "vercel.app", "blogspot.com", "wordpress.com"})
+_BIOLINK_SKIP_PATHS = (
+    "/terms",
+    "/privacy",
+    "/policy",
+    "/legal",
+    "/cookies",
+    "/pricing",
+    "/help",
+    "/support",
+    "/faq",
+    "/blog",
+    "/about",
+    "/contact",
+    "/report",
+    "/marketplace",
+    "/discover",
+)
 _TOGEL_SAFE_MARKET_RE = re.compile(r"\b(togel|toto|keluaran|pengeluaran|data|live\s*draw|server)\b", re.I)
 _JUDOL_BRAND_IN_ROW_RE = re.compile(
     r"(slot|gacor|togel|toto|maxwin|selot|rtp|judol|scatter|mahjong|pragmatic|sbobet|pay4d|\d{2,}toto|toto\d+)",
@@ -332,20 +350,57 @@ def extract_page_content(html: str, base_url: str, root_domain: str) -> dict[str
     )
 
     outlinks: list[str] = []
+    seen_outlink_roots: set[str] = set()
+    base_host = (urlsplit(base_url).hostname or "").lower()
+    is_bio = is_biolink_aggregator(root_domain)
+    max_outlinks = 12 if is_bio else 15
+
+    def _maybe_add_outlink(resolved_url: str, is_amp: bool = False) -> None:
+        if len(outlinks) >= max_outlinks:
+            return
+        canon_out = normalize_url(resolved_url)
+        if not canon_out.ok:
+            return
+        if is_protected_official(canon_out.root_domain, canon_out.path):
+            return
+        # Never loop bio-link aggregators into other bio-links or platform utility pages.
+        if is_bio:
+            if canon_out.root_domain == root_domain or is_biolink_aggregator(canon_out.root_domain):
+                return
+            lower_path = canon_out.path.lower()
+            if any(lower_path == p or lower_path.startswith(f"{p}/") for p in _BIOLINK_SKIP_PATHS):
+                return
+        else:
+            out_host = (urlsplit(canon_out.submit_url).hostname or "").lower()
+            same_root = canon_out.root_domain == root_domain
+            same_host = out_host == base_host
+            # Drop self-links / internal subpages like /desktop/crash-game unless distinct AMP subdomain.
+            if same_host or (same_root and not (is_amp and root_domain in _SHARED_AMP_HOSTS)):
+                return
+            if is_biolink_aggregator(canon_out.root_domain):
+                return
+
+        dedup_key = f"{canon_out.root_domain}:{canon_out.subdomain}" if canon_out.root_domain in _SHARED_AMP_HOSTS else canon_out.root_domain
+        if dedup_key in seen_outlink_roots:
+            return
+        seen_outlink_roots.add(dedup_key)
+        outlinks.append(resolved_url)
+
     for link_tag in tree.css('link[rel="amphtml"]'):
         href = (link_tag.attributes.get("href") or "").strip()
         if href:
-            outlinks.append(urljoin(base_url, href))
+            _maybe_add_outlink(urljoin(base_url, href), is_amp=True)
 
-    is_bio = is_biolink_aggregator(root_domain)
     for a_tag in tree.css("a[href]")[:200]:
+        if len(outlinks) >= max_outlinks:
+            break
         href = (a_tag.attributes.get("href") or "").strip()
         if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
             continue
         resolved = urljoin(base_url, href)
         label = a_tag.text(strip=True)
         if is_bio or _ALT_LINK_LABEL_RE.search(label):
-            outlinks.append(resolved)
+            _maybe_add_outlink(resolved)
 
     # Remove script/style noise only after collecting link tags on the same parsed DOM tree.
     for tag in tree.css("script, style, noscript, svg"):
