@@ -146,7 +146,7 @@ def _build_ai_providers() -> tuple[AIProviderConfig, ...]:
             os.environ.get("GEMINI_API_KEY", "").strip(),
             _split_models(
                 os.environ.get("GEMINI_MODEL", ""),
-                "gemini-2.5-flash,gemini-2.5-flash-lite,gemini-flash-latest",
+                "gemini-3.5-flash-lite,gemini-flash-lite-latest,gemini-3.1-flash-lite",
             ),
             25.0,
         ),
@@ -168,7 +168,10 @@ def _build_ai_providers() -> tuple[AIProviderConfig, ...]:
             "groq",
             "https://api.groq.com/openai/v1",
             os.environ.get("GROQ_API_KEY", "").strip(),
-            _split_models(os.environ.get("GROQ_MODEL", ""), "llama-3.3-70b-versatile"),
+            _split_models(
+                os.environ.get("GROQ_MODEL", ""),
+                "openai/gpt-oss-120b,qwen/qwen3.8-27b,openai/gpt-oss-20b",
+            ),
             25.0,
         ),
     ]

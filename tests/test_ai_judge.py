@@ -435,3 +435,326 @@ def test_check_ai_requires_valid_classification_json(monkeypatch) -> None:
     assert invalid["status"] == "GAGAL"
     assert invalid["error"] == "invalid_json"
     assert valid["status"] == "OK"
+
+
+def test_gemini_list_error_payload_extracts_replacement_hint() -> None:
+    from judol_hunter.ai_judge import ProviderState, _classify_http_error, _extract_error_detail
+
+    req = httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
+    resp = httpx.Response(
+        404,
+        request=req,
+        json=[
+            {
+                "error": {
+                    "code": 404,
+                    "message": "This model models/gemini-2.5-flash is deprecated.\nPlease update your code to use models/gemini-3.5-flash-lite for best performance.",
+                }
+            }
+        ],
+    )
+    detail = _extract_error_detail(resp)
+    assert "\n" not in detail
+    assert "gemini-3.5-flash-lite" in detail
+
+    st = ProviderState(config=AIProviderConfig(name="gemini:gemini-2.5-flash", base_url="http://g", api_key="k", model="gemini-2.5-flash"))
+    exc = httpx.HTTPStatusError("404", request=req, response=resp)
+    err_code, hint, disable, _ = _classify_http_error(exc, st)
+    assert err_code == "HTTP 404 model_not_found"
+    assert disable is True
+    assert "saran provider: gemini-3.5-flash-lite" in hint
+
+
+def test_think_block_and_lowercase_verdict_normalization() -> None:
+    from judol_hunter.ai_judge import _validate_ai_response
+
+    raw = (
+        "<think>Thinking step by step [1] [2]\nLet's classify.</think>\n"
+        '[{"id": "5", "verdict": "uncertain", "category": "", "targets_indonesia": false, "confidence": 0.2, "reason": "Kurang bukti"}]'
+    )
+    parsed = parse_ai_batch_response(raw)
+    validated = _validate_ai_response(parsed, {5})
+    assert 5 in validated
+    assert validated[5]["verdict"] == "UNCERTAIN"
+    assert validated[5]["category"] == "none"
+
+
+def test_pick_model_suggestions_excludes_audio_tts_guard_and_deprecated() -> None:
+    from judol_hunter.ai_judge import _pick_model_suggestions
+
+    gemini_avail = {
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-image",
+        "gemini-2.5-computer-use-preview-10-2025",
+        "gemini-3.5-flash-lite",
+        "gemini-flash-lite-latest",
+    }
+    gemini_sugs = _pick_model_suggestions(gemini_avail, "gemini-2.0-flash", "gemini")
+    assert "gemini-3.5-flash-lite" in gemini_sugs
+    assert "gemini-2.5-flash-image" not in gemini_sugs
+    assert "gemini-2.5-flash" not in gemini_sugs
+
+    groq_avail = {
+        "canopylabs/orpheus-v1-english",
+        "meta-llama/llama-prompt-guard-2-22m",
+        "openai/gpt-oss-120b",
+        "qwen/qwen3.8-27b",
+    }
+    groq_sugs = _pick_model_suggestions(groq_avail, "llama-3.3-70b-versatile", "groq")
+    assert "openai/gpt-oss-120b" in groq_sugs
+    assert "qwen/qwen3.8-27b" in groq_sugs
+    assert "canopylabs/orpheus-v1-english" not in groq_sugs
+    assert "meta-llama/llama-prompt-guard-2-22m" not in groq_sugs
+
+
+def test_partial_batch_preserves_omitted_candidate_in_needs_ai(tmp_path: Path) -> None:
+    repo = Repository(tmp_path / "partial.db")
+    try:
+        repo.insert_seeds(
+            [
+                CandidateSeed(canonical=normalize_url("https://satu.cfd"), source="test"),
+                CandidateSeed(canonical=normalize_url("https://dua.cfd"), source="test"),
+            ]
+        )
+        pending = repo.fetch_pending_verification(10)
+        for item in pending:
+            repo.save_verification(
+                VerificationRecord(
+                    candidate_id=item["id"],
+                    status="needs_ai",
+                    category="unknown",
+                    heuristic_score=50,
+                    ai_confidence=0.0,
+                    priority_score=50.0,
+                    origin_ip="1.1.1.1",
+                    judge_reason="borderline",
+                    final_url=item["submit_url"],
+                    http_status=200,
+                    page_title="Test",
+                    matched_signals=[],
+                    html_excerpt="excerpt",
+                )
+            )
+
+        id1 = pending[0]["id"]
+        judge = MultiProviderAIJudge((AIProviderConfig(name="p:ok", base_url="http://p", api_key="k", model="m"),))
+
+        async def partial_call(_cfg: AIProviderConfig, _msg: str) -> str:
+            import json
+
+            return json.dumps(
+                [
+                    {
+                        "id": id1,
+                        "verdict": "ILLEGAL",
+                        "category": "judol",
+                        "targets_indonesia": True,
+                        "confidence": 0.95,
+                        "reason": "Valid",
+                    }
+                ]
+            )
+
+        judge._call_provider = partial_call  # type: ignore[method-assign]
+        assert asyncio.run(judge.process_pending_ai(repo, batch_size=10)) == 1
+        by_status = repo.get_stats()["by_status"]
+        assert by_status.get("queued") == 1
+        assert by_status.get("needs_ai") == 1
+        assert by_status.get("rejected_local", 0) == 0
+    finally:
+        repo.close()
+
+
+def test_ai_approval_updates_verified_at_and_guards_excluded_items(tmp_path: Path) -> None:
+    import time as pytime
+    from judol_hunter.csv_sink import ReadyFileSink
+
+    repo = Repository(tmp_path / "ai-latest.db")
+    sink = ReadyFileSink(tmp_path / "ready.csv", tmp_path / "ready.txt")
+    try:
+        repo.insert_seeds(
+            [
+                CandidateSeed(canonical=normalize_url("https://fast-lama.cfd"), source="test"),
+                CandidateSeed(canonical=normalize_url("https://lolos-ai.cfd"), source="test"),
+                CandidateSeed(canonical=normalize_url("https://excluded-midflight.cfd"), source="test"),
+            ]
+        )
+        pending = repo.fetch_pending_verification(10)
+        fast_id, ai_id, exc_id = pending[0]["id"], pending[1]["id"], pending[2]["id"]
+
+        repo.save_verification(
+            VerificationRecord(
+                candidate_id=fast_id,
+                status="queued",
+                category="judol",
+                heuristic_score=95,
+                ai_confidence=0.99,
+                priority_score=100.0,
+                origin_ip="1.1.1.1",
+                judge_reason="Fast-track deterministic pass (score=95)",
+                final_url="https://fast-lama.cfd",
+                http_status=200,
+                page_title="Slot Fast",
+                matched_signals=[],
+                html_excerpt="",
+            )
+        )
+        for cid, url in ((ai_id, "https://lolos-ai.cfd"), (exc_id, "https://excluded-midflight.cfd")):
+            repo.save_verification(
+                VerificationRecord(
+                    candidate_id=cid,
+                    status="needs_ai",
+                    category="unknown",
+                    heuristic_score=55,
+                    ai_confidence=0.0,
+                    priority_score=55.0,
+                    origin_ip="1.1.1.1",
+                    judge_reason="Borderline",
+                    final_url=url,
+                    http_status=200,
+                    page_title="Test",
+                    matched_signals=[],
+                    html_excerpt="excerpt",
+                )
+            )
+        # Ensure second-level timestamp advances strictly past fast-lama's verified_at.
+        pytime.sleep(1.1)
+        # Simulate external exclude of exc_id before AI decision arrives.
+        repo.exclude_urls([normalize_url("https://excluded-midflight.cfd")])
+
+        applied_ai, ts_ai = repo.apply_ai_decision(ai_id, "queued", "compromised", 0.94, "Disusupi judol")
+        applied_exc, _ = repo.apply_ai_decision(exc_id, "queued", "judol", 0.96, "Harus gagal")
+        assert applied_ai is True
+        assert ts_ai != ""
+        assert applied_exc is False
+
+        latest = repo.list_ready_candidates(limit=8, sort="latest")
+        assert latest[0]["submit_url"] == "https://lolos-ai.cfd"
+        assert latest[0]["category"] == "compromised"
+
+        # Process AI batch event generation + sink write.
+        judge = MultiProviderAIJudge((AIProviderConfig(name="p:ok", base_url="http://p", api_key="k", model="m"),))
+        assert sink.append_if_new("https://lolos-ai.cfd", normalize_url("https://lolos-ai.cfd").canonical_key, "compromised", 55, "test", "Test", ts_ai)
+        assert "lolos-ai.cfd" in (tmp_path / "ready.csv").read_text(encoding="utf-8-sig")
+    finally:
+        repo.close()
+
+
+def test_omitted_candidate_rotates_and_retires_after_three_misses(tmp_path: Path) -> None:
+    repo = Repository(tmp_path / "omit-rotate.db")
+    try:
+        repo.insert_seeds(
+            [
+                CandidateSeed(canonical=normalize_url("https://macet.cfd"), source="test"),
+                CandidateSeed(canonical=normalize_url("https://lancar.cfd"), source="test"),
+            ]
+        )
+        pending = repo.fetch_pending_verification(10)
+        macet_id, lancar_id = pending[0]["id"], pending[1]["id"]
+        for cid, url in ((macet_id, "https://macet.cfd"), (lancar_id, "https://lancar.cfd")):
+            repo.save_verification(
+                VerificationRecord(
+                    candidate_id=cid,
+                    status="needs_ai",
+                    category="unknown",
+                    heuristic_score=55,
+                    ai_confidence=0.0,
+                    priority_score=55.0,
+                    origin_ip="1.1.1.1",
+                    judge_reason="Borderline",
+                    final_url=url,
+                    http_status=200,
+                    page_title="Test",
+                    matched_signals=[],
+                    html_excerpt="excerpt",
+                )
+            )
+
+        judge = MultiProviderAIJudge((AIProviderConfig(name="p:ok", base_url="http://p", api_key="k", model="m"),))
+
+        async def approve_only_lancar(_cfg: AIProviderConfig, _msg: str) -> str:
+            import json
+
+            return json.dumps(
+                [
+                    {
+                        "id": lancar_id,
+                        "verdict": "ILLEGAL",
+                        "category": "judol",
+                        "targets_indonesia": True,
+                        "confidence": 0.9,
+                        "reason": "OK",
+                    }
+                ]
+            )
+
+        judge._call_provider = approve_only_lancar  # type: ignore[method-assign]
+        asyncio.run(judge.process_pending_ai(repo, batch_size=10))
+        # First miss keeps macet in needs_ai with retry count = 1.
+        assert judge._omitted_retries.get(macet_id) == 1
+        assert repo.get_stats()["by_status"].get("needs_ai") == 1
+
+        # Simulate 2 more omissions by returning a non-matching approved peer or invoking miss path directly.
+        for _ in range(2):
+            repo.insert_seeds([CandidateSeed(canonical=normalize_url(f"https://peer{_}.cfd"), source="test")])
+        peers = repo.fetch_pending_verification(10)
+        for idx, p in enumerate(peers):
+            repo.save_verification(
+                VerificationRecord(
+                    candidate_id=p["id"],
+                    status="needs_ai",
+                    category="unknown",
+                    heuristic_score=45,
+                    ai_confidence=0.0,
+                    priority_score=45.0,
+                    origin_ip="1.1.1.1",
+                    judge_reason="Borderline",
+                    final_url=p["submit_url"],
+                    http_status=200,
+                    page_title="Peer",
+                    matched_signals=[],
+                    html_excerpt="excerpt",
+                )
+            )
+            async def approve_peer(_cfg: AIProviderConfig, _msg: str, target_id=p["id"]) -> str:
+                import json
+
+                return json.dumps(
+                    [{"id": target_id, "verdict": "BENIGN", "category": "none", "targets_indonesia": False, "confidence": 0.9, "reason": "Benign"}]
+                )
+            judge._call_provider = approve_peer  # type: ignore[method-assign]
+            # Bump macet ahead isn't needed since macet already bumped only 5s; reset updated_at by ordering id check:
+            with repo._write_tx() as conn:
+                conn.execute("UPDATE candidates SET updated_at = '2000-01-01T00:00:00Z' WHERE id = ?", (macet_id,))
+            asyncio.run(judge.process_pending_ai(repo, batch_size=10))
+
+        assert repo.get_stats()["by_status"].get("needs_ai", 0) == 0
+        assert macet_id not in judge._omitted_retries
+    finally:
+        repo.close()
+
+
+def test_ai_warnings_and_events_include_timestamps() -> None:
+    judge = MultiProviderAIJudge(
+        (
+            AIProviderConfig(name="gemini:test", base_url="https://g", api_key="secret-1234", model="gemini-3.5-flash-lite"),
+            AIProviderConfig(name="groq:test", base_url="https://q", api_key="secret-5678", model="openai/gpt-oss-120b"),
+        )
+    )
+    st_limit, st_err = judge._states[0], judge._states[1]
+    # Non-limit 500 error updates warnings with is_limit=False and does NOT create AI_RATE_LIMIT notif.
+    judge._record_failure(st_err, "HTTP 500", "Gangguan sementara", False, 30.0)
+    assert len(judge.recent_events) == 0
+
+    # Rate limit 429 creates AI_RATE_LIMIT event with timestamp and sets is_limit=True in warnings.
+    judge._record_failure(st_limit, "HTTP 429 rate_limit", "Kena limit/kuota sementara", False, 60.0)
+    warnings = judge.active_warnings()
+    assert len(warnings) == 2
+    limit_warn = next(w for w in warnings if w.get("model") == "gemini:test")
+    other_warn = next(w for w in warnings if w.get("model") == "groq:test")
+    assert limit_warn["is_limit"] is True
+    assert other_warn["is_limit"] is False
+    assert isinstance(limit_warn.get("timestamp"), float)
+    assert len(judge.recent_events) == 1
+    assert judge.recent_events[0]["code"] == "AI_RATE_LIMIT"
+    assert isinstance(judge.recent_events[0]["timestamp"], float)
