@@ -52,7 +52,11 @@ def test_personal_scraper_results_csv_export_sheets_and_pop_undo(tmp_path: Path)
             page = client.get("/")
             assert page.status_code == 200
             assert "Judol Hunter" in page.text
+            assert "/static/app.js" in page.text
+            assert "/static/styles.css" in page.text
             assert "IMPHNEN" not in page.text
+            assert client.get("/static/styles.css").status_code == 200
+            assert client.get("/static/app.js").status_code == 200
             stats_resp = client.get("/api/stats")
             assert stats_resp.status_code == 200
             assert stats_resp.json()["data"]["workers"]["csv_count"] == 6
@@ -73,6 +77,13 @@ def test_personal_scraper_results_csv_export_sheets_and_pop_undo(tmp_path: Path)
 
             results = client.get("/api/results?category=judol").json()["data"]["items"]
             assert len(results) == 6
+
+            latest_results = client.get("/api/results?limit=3&sort=latest").json()["data"]["items"]
+            assert len(latest_results) == 3
+            assert [it["id"] for it in latest_results] == sorted([it["id"] for it in results], reverse=True)[:3]
+
+            # Invalid sort parameter must fall back cleanly to whitelisted priority order.
+            assert client.get("/api/results?limit=2&sort=DROP%20TABLE").status_code == 200
 
             exc_resp = client.post("/api/exclude", json={"text": "https://slot0.cfd\nhttps://teman-sudah.xyz"})
             assert exc_resp.status_code == 200
@@ -146,5 +157,100 @@ def test_serve_starts_model_catalog_validation_in_background(tmp_path: Path, mon
         with TestClient(app) as client:
             assert client.get("/api/stats").status_code == 200
             assert called.wait(timeout=1)
+    finally:
+        repo.close()
+
+
+def test_startup_one_time_cleanup_purges_foreign_and_fixes_phishing_category(tmp_path: Path) -> None:
+    db_path = tmp_path / "cleanup.db"
+    csv_path = tmp_path / "ready_links.csv"
+    txt_path = tmp_path / "ready_links.txt"
+    repo = Repository(db_path)
+    sink = ReadyFileSink(csv_path, txt_path)
+    try:
+        repo.insert_seeds(
+            [
+                CandidateSeed(canonical=normalize_url("https://giris-resmi-sweetbonanza.ink"), source="urlscan"),
+                CandidateSeed(canonical=normalize_url("https://bigtoto777.com"), source="ip_pivot"),
+                CandidateSeed(canonical=normalize_url("https://slotindo-asli.cfd"), source="urlscan"),
+                CandidateSeed(canonical=normalize_url("https://already-submitted-tr.ink"), source="urlscan"),
+            ]
+        )
+        pending = repo.fetch_pending_verification(10)
+        records = [
+            ("giris-resmi-sweetbonanza.ink", "queued", "judol", "Sweet Bonanza Slot Rehberi Sweet Bonanza Oyna Türkiye"),
+            ("bigtoto777.com", "queued", "phishing", "BALADEWA69 | merupakan situs judi selot gacor"),
+            ("slotindo-asli.cfd", "queued", "judol", "SLOTINDO - Situs Slot Gacor Hari Ini Resmi Indonesia"),
+            ("already-submitted-tr.ink", "queued", "judol", "Sweet Bonanza Türkiye İncelemesi"),
+        ]
+        for row in pending:
+            url = row["submit_url"]
+            for needle, status, cat, title in records:
+                if needle in url:
+                    repo.save_verification(
+                        VerificationRecord(
+                            candidate_id=row["id"],
+                            status=status,
+                            category=cat,
+                            heuristic_score=90,
+                            ai_confidence=0.99,
+                            priority_score=95.0,
+                            origin_ip="1.2.3.4",
+                            judge_reason="Fast-track deterministic pass (score=90)",
+                            final_url=url,
+                            http_status=200,
+                            page_title=title,
+                            matched_signals=[],
+                            html_excerpt="",
+                        )
+                    )
+                    sink.append_if_new(url, row["canonical_key"], cat, 90, row["source"], title)
+                    if "already-submitted-tr.ink" in url:
+                        with repo._write_tx() as conn:
+                            conn.execute("UPDATE candidates SET status = 'submitted' WHERE id = ?", (row["id"],))
+                    break
+
+        cfg = Config(
+            db_path=db_path,
+            ready_csv_path=csv_path,
+            ready_txt_path=txt_path,
+            ai_providers=(AIProviderConfig(name="gemini:test", base_url="https://g", api_key="k", model="m"),),
+        )
+        app = create_app(cfg, repo=repo, sink=sink)
+        with TestClient(app) as client:
+            # Non-limit events (e.g. startup cleanup) stay out of popup notifications.
+            stats = client.get("/api/stats").json()["data"]
+            assert stats["notifications"] == []
+
+            # Simulate 429 rate-limit failure -> notifications contains AI_RATE_LIMIT only.
+            st = app.state.coordinator._ai._states[0]
+            app.state.coordinator._ai._record_failure(st, "HTTP 429 rate_limit", "Quota sementara habis", False, 60.0)
+            stats_after = client.get("/api/stats").json()["data"]
+            notifs = stats_after["notifications"]
+            assert len(notifs) == 1
+            assert notifs[0]["code"] == "AI_RATE_LIMIT"
+            assert isinstance(notifs[0]["timestamp"], float)
+            assert any(w.get("is_limit") is True for w in stats_after["warnings"])
+
+            results = client.get("/api/results?limit=8&sort=latest").json()["data"]["items"]
+            urls = [it["submit_url"] for it in results]
+            assert "https://giris-resmi-sweetbonanza.ink" not in urls
+            assert "https://bigtoto777.com" in urls
+            assert "https://slotindo-asli.cfd" in urls
+            bigtoto_row = next(it for it in results if "bigtoto777.com" in it["submit_url"])
+            assert bigtoto_row["category"] == "judol"
+            assert "judge_reason" in bigtoto_row and "ai_confidence" in bigtoto_row
+
+            csv_text = csv_path.read_text(encoding="utf-8-sig")
+            txt_text = txt_path.read_text(encoding="utf-8")
+            assert "giris-resmi-sweetbonanza.ink" not in csv_text
+            assert "giris-resmi-sweetbonanza.ink" not in txt_text
+            assert "bigtoto777.com,bigtoto777.com,judol," in csv_text
+            # Previously submitted row remains untouched in DB.
+            assert repo.get_stats()["by_status"].get("submitted") == 1
+
+        # Second startup must be a no-op (skipped=True).
+        second = repo.cleanup_existing_non_indonesia_once(sink)
+        assert second["skipped"] is True
     finally:
         repo.close()

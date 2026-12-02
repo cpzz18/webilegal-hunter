@@ -27,7 +27,7 @@ judol-hunter = "judol_hunter.cli:main"
 include = ["judol_hunter*"]
 
 [tool.setuptools.package-data]
-judol_hunter = ["web/*.html"]
+judol_hunter = ["web/*.html", "web/*.css", "web/*.js"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

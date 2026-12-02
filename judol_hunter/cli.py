@@ -10,14 +10,15 @@ from pathlib import Path
 
 import uvicorn
 
-from judol_hunter.ai_judge import MultiProviderAIJudge
-from judol_hunter.app import WorkerCoordinator, create_app
-from judol_hunter.canonical import extract_urls_from_text, normalize_url
-from judol_hunter.collectors import ingest_text_blob, run_certstream_listener
+from judol_hunter.api.app import create_app
 from judol_hunter.config import load_config
-from judol_hunter.csv_sink import ReadyFileSink
-from judol_hunter.repository import Repository
-from judol_hunter.verifier import WebVerifier
+from judol_hunter.domain.canonical import extract_urls_from_text, normalize_url
+from judol_hunter.services.ai_judge import MultiProviderAIJudge
+from judol_hunter.services.collectors import ingest_text_blob, run_certstream_listener
+from judol_hunter.services.coordinator import WorkerCoordinator
+from judol_hunter.services.verifier import WebVerifier
+from judol_hunter.storage.csv_sink import ReadyFileSink
+from judol_hunter.storage.repository import Repository
 
 
 def _configure_logging() -> None:
@@ -37,12 +38,12 @@ def _build_coordinator(cfg):
     )
     ai_judge = MultiProviderAIJudge(cfg.ai_providers)
     coord = WorkerCoordinator(cfg, repo, verifier, ai_judge, sink)
-    return repo, sink, ai_judge, coord
+    return repo, sink, verifier, ai_judge, coord
 
 
 async def _cmd_scrape(args: argparse.Namespace) -> int:
     cfg = load_config()
-    repo, sink, _, coord = _build_coordinator(cfg)
+    repo, sink, verifier, ai_judge, coord = _build_coordinator(cfg)
     try:
         sink.backfill_from_repo(repo)
         sources = [s.strip() for s in args.sources.split(",") if s.strip()] if args.sources else None
@@ -58,12 +59,14 @@ async def _cmd_scrape(args: argparse.Namespace) -> int:
         print(f"Statistik terbaru: {repo.get_stats()}")
         return 0
     finally:
+        await verifier.aclose()
+        await ai_judge.aclose()
         repo.close()
 
 
 async def _cmd_verify(args: argparse.Namespace) -> int:
     cfg = load_config()
-    repo, sink, ai_judge, coord = _build_coordinator(cfg)
+    repo, sink, verifier, ai_judge, coord = _build_coordinator(cfg)
     try:
         repo.reset_stuck_verifying(older_than_minutes=0)
         sink.backfill_from_repo(repo)
@@ -82,6 +85,8 @@ async def _cmd_verify(args: argparse.Namespace) -> int:
         print(f"Selesai. Stats: {repo.get_stats()}, CSV total: {sink.count()}")
         return 0
     finally:
+        await verifier.aclose()
+        await ai_judge.aclose()
         repo.close()
 
 
@@ -91,13 +96,20 @@ async def _cmd_check_ai(cfg) -> int:
         return 1
 
     judge = MultiProviderAIJudge(cfg.ai_providers)
-    report = await judge.probe_all_models()
-    print(f"{'STATUS':<18} {'MODEL':<38} {'ERROR':<24} {'DETAIL / PETUNJUK'}")
-    print("-" * 140)
+    try:
+        report = await judge.probe_all_models()
+    finally:
+        await judge.aclose()
+    print(f"{'STATUS':<16} {'MODEL':<40} {'ERROR':<26} {'DETAIL / PETUNJUK'}")
+    print("-" * 125)
     for row in report:
-        detail = row.get("detail") or row["hint"]
-        print(f"{row['status']:<18} {row['name']:<38} {row['error']:<24} {detail}")
-    return 1 if any(row["status"] in ("GAGAL", "TIDAK TERSEDIA") for row in report) else 0
+        detail = " ".join((row.get("detail") or "").split())
+        hint = " ".join((row.get("hint") or "").split())
+        note = f"{hint} | {detail}" if detail and hint else (detail or hint)
+        print(f"{row['status']:<16} {row['name']:<40} {row['error']:<26} {note[:140]}")
+    ok_count = sum(1 for row in report if row["status"] == "OK")
+    print(f"\nRingkasan: {ok_count}/{len(report)} model siap dipakai.")
+    return 0 if ok_count >= 1 else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -126,6 +138,10 @@ def main(argv: list[str] | None = None) -> int:
 
     p_exclude = sub.add_parser("exclude", help="Kecualikan daftar URL dari file teks/CSV")
     p_exclude.add_argument("file", type=Path)
+
+    p_purge = sub.add_parser("purge-non-id", help="Audit & bersihkan link non-Indonesia pada antrean siap submit")
+    p_purge.add_argument("--dry-run", action="store_true", help="Tampilkan daftar link tanpa mengubah database/CSV")
+    p_purge.add_argument("--force", action="store_true", help="Jalankan ulang meski cleanup startup sudah pernah berjalan")
 
     args = parser.parse_args(argv)
     cfg = load_config()
@@ -174,6 +190,25 @@ def main(argv: list[str] | None = None) -> int:
             sink.register_external_keys(keys)
             sink.remove_keys(keys)
             print(f"Exclude selesai: {res}")
+            return 0
+        finally:
+            repo.close()
+
+    if args.command == "purge-non-id":
+        repo = Repository(cfg.db_path)
+        sink = None if args.dry_run else ReadyFileSink(cfg.ready_csv_path, cfg.ready_txt_path)
+        try:
+            res = repo.cleanup_existing_non_indonesia_once(
+                sink=sink,
+                dry_run=args.dry_run,
+                force=args.force or not args.dry_run,
+            )
+            print(
+                f"Purge non-ID (dry_run={res.get('dry_run')}): checked={res.get('checked', 0)}, "
+                f"removed={res.get('removed', 0)}, fixed_category={res.get('fixed_category', 0)}"
+            )
+            for item in res.get("removed_urls", [])[:30]:
+                print(f"  - {item['url']} | {item['title']} ({item['reason']})")
             return 0
         finally:
             repo.close()
