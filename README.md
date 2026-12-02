@@ -88,6 +88,7 @@ Perintah CLI tambahan di Linux/macOS:
 .venv/bin/judol-hunter scrape --certstream-seconds 60
 .venv/bin/judol-hunter verify
 .venv/bin/judol-hunter purge-non-id --dry-run
+.venv/bin/judol-hunter prune-snowball --dry-run
 .venv/bin/judol-hunter import daftar_url.txt
 .venv/bin/judol-hunter exclude link_sudah_lapor.txt
 ```
@@ -111,6 +112,8 @@ Perintah CLI tambahan di Windows:
 .venv\Scripts\judol-hunter.exe scrape --certstream-seconds 60
 .venv\Scripts\judol-hunter.exe verify
 .venv\Scripts\judol-hunter.exe purge-non-id --dry-run
+.venv\Scripts\judol-hunter.exe prune-snowball --dry-run
+.venv\Scripts\judol-hunter.exe prune-snowball --all-snowball
 .venv\Scripts\judol-hunter.exe import daftar_url.txt
 .venv\Scripts\judol-hunter.exe exclude link_sudah_lapor.txt
 ```
