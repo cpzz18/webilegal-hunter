@@ -109,6 +109,48 @@ def test_stats_cache_invalidates_post_commit_and_indexes_avoid_temp_btree(tmp_pa
             p_ai = conn.execute(
                 "EXPLAIN QUERY PLAN SELECT id FROM candidates WHERE status = 'needs_ai' ORDER BY updated_at ASC, heuristic_score DESC, id ASC LIMIT 10"
             ).fetchall()
-        assert not any("TEMP B-TREE" in str(dict(r)) for r in [*p_latest, *p_ai])
+            p_source = conn.execute(
+                "EXPLAIN QUERY PLAN SELECT source, COUNT(*), SUM(CASE WHEN status IN ('queued','submitted') THEN 1 ELSE 0 END) FROM candidates GROUP BY source"
+            ).fetchall()
+            p_cat = conn.execute(
+                "EXPLAIN QUERY PLAN SELECT category, COUNT(*) FROM candidates WHERE status IN ('queued','submitted') GROUP BY category"
+            ).fetchall()
+        plans_no_temp = [str(dict(r)) for r in [*p_latest, *p_ai, *p_source]]
+        assert not any("TEMP B-TREE" in line for line in plans_no_temp)
+        assert all("COVERING INDEX" in line or "INDEX" in line for line in plans_no_temp)
+        assert any("COVERING INDEX" in str(dict(r)) for r in p_cat)
+    finally:
+        repo.close()
+
+
+def test_prune_snowball_backlog_preserves_ready_and_submitted_rows(tmp_path: Path) -> None:
+    repo = Repository(tmp_path / "prune.db")
+    try:
+        ready_seed = CandidateSeed(canonical=normalize_url("https://ready88.cfd"), source="urlscan")
+        bio_snow = CandidateSeed(canonical=normalize_url("https://heylink.me/spam1"), source="snowball")
+        dom_a1 = CandidateSeed(canonical=normalize_url("https://spamdom.cfd/a"), source="snowball")
+        dom_a2 = CandidateSeed(canonical=normalize_url("https://spamdom.cfd/b"), source="snowball")
+        manual_pending = CandidateSeed(canonical=normalize_url("https://manual99.cfd"), source="manual_seed")
+        repo.insert_seeds([ready_seed, bio_snow, dom_a1, dom_a2, manual_pending])
+
+        # Mark first row as queued (ready).
+        pending = repo.fetch_pending_verification(1)
+        _save_item(repo, pending[0]["id"], "queued", 92, 95.0)
+        assert repo.count_discovered() == 4
+
+        dry = repo.prune_snowball_backlog(max_per_domain=1, dry_run=True)
+        assert dry["total_snowball_discovered"] == 3
+        assert dry["would_remove"] == 2
+        assert dry["removed"] == 0
+        assert repo.count_discovered() == 4
+
+        pruned = repo.prune_snowball_backlog(max_per_domain=1, dry_run=False)
+        assert pruned["removed"] == 2
+        assert repo.count_discovered() == 2
+
+        cleared = repo.prune_snowball_backlog(all_snowball=True, dry_run=False)
+        assert cleared["removed"] == 1
+        assert repo.count_discovered() == 1
+        assert repo.get_stats()["by_status"].get("queued") == 1
     finally:
         repo.close()

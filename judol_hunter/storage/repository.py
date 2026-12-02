@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from judol_hunter.domain.canonical import CanonicalResult
+from judol_hunter.domain.whitelist import BIOLINK_AGGREGATOR_ROOTS
 from judol_hunter.storage.cleanup import cleanup_existing_non_indonesia_once as _run_cleanup
 
 
@@ -174,6 +175,12 @@ class Repository:
                     ON candidates(status, verified_at DESC, id DESC);
                 CREATE INDEX IF NOT EXISTS idx_candidates_status_needs_ai
                     ON candidates(status, updated_at ASC, heuristic_score DESC, id ASC);
+                CREATE INDEX IF NOT EXISTS idx_candidates_source_status
+                    ON candidates(source, status);
+                CREATE INDEX IF NOT EXISTS idx_candidates_status_category
+                    ON candidates(status, category);
+                CREATE INDEX IF NOT EXISTS idx_candidates_parent
+                    ON candidates(parent_id) WHERE parent_id IS NOT NULL;
 
                 CREATE TABLE IF NOT EXISTS evidence (
                     candidate_id INTEGER PRIMARY KEY REFERENCES candidates(id) ON DELETE CASCADE,
@@ -667,21 +674,132 @@ class Repository:
                        SUM(CASE WHEN status IN ('queued','submitted') THEN 1 ELSE 0 END) AS ready_or_sent
                 FROM candidates
                 GROUP BY source
-                ORDER BY ready_or_sent DESC, total DESC
                 """
             ).fetchall()
+            sources = sorted(
+                (dict(r) for r in source_rows),
+                key=lambda item: (int(item.get("ready_or_sent") or 0), int(item.get("total") or 0)),
+                reverse=True,
+            )
 
             result = {
                 "total_candidates": sum(by_status.values()),
                 "by_status": by_status,
                 "by_category": by_category,
-                "sources": [dict(r) for r in source_rows],
+                "sources": sources,
             }
 
         with self._stats_lock:
             self._stats_cache = result
             self._stats_cache_until = time.monotonic() + self.STATS_CACHE_TTL_SECONDS
         return result
+
+    def count_discovered(self) -> int:
+        """Count pending discovered rows quickly via the leading status index."""
+        with self._read_conn() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM candidates WHERE status = 'discovered'").fetchone()
+            return int(row[0]) if row else 0
+
+    def prune_snowball_backlog(
+        self,
+        max_per_domain: int = 1,
+        all_snowball: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, int]:
+        """Safely prune discovered snowball backlog without touching queued/submitted rows."""
+        keep_n = max(0, int(max_per_domain))
+        with self._read_conn() as conn:
+            total_row = conn.execute(
+                "SELECT COUNT(*) FROM candidates WHERE status = 'discovered' AND source = 'snowball'"
+            ).fetchone()
+            total_discovered_snowball = int(total_row[0]) if total_row else 0
+
+        if total_discovered_snowball == 0:
+            return {
+                "total_snowball_discovered": 0,
+                "would_remove": 0,
+                "removed": 0,
+                "remaining_discovered": self.count_discovered(),
+            }
+
+        biolink_list = sorted(BIOLINK_AGGREGATOR_ROOTS)
+        biolink_placeholders = ",".join("?" for _ in biolink_list)
+        ids_to_delete: list[int] = []
+
+        if all_snowball or keep_n == 0:
+            would_remove = total_discovered_snowball
+        else:
+            with self._read_conn() as conn:
+                rows = conn.execute(
+                    f"""
+                    WITH ranked AS (
+                        SELECT id,
+                               root_domain,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY root_domain
+                                   ORDER BY priority_score DESC, id ASC
+                               ) AS rn
+                        FROM candidates
+                        WHERE status = 'discovered' AND source = 'snowball'
+                    )
+                    SELECT id
+                    FROM ranked
+                    WHERE root_domain IN ({biolink_placeholders}) OR rn > ?
+                    """,
+                    [*biolink_list, keep_n],
+                ).fetchall()
+                ids_to_delete = [int(r["id"]) for r in rows]
+                would_remove = len(ids_to_delete)
+
+        if dry_run:
+            return {
+                "total_snowball_discovered": total_discovered_snowball,
+                "would_remove": would_remove,
+                "removed": 0,
+                "remaining_discovered": self.count_discovered(),
+            }
+
+        removed = 0
+        if all_snowball or keep_n == 0:
+            # Chunked DELETE avoids giant WAL transactions while preserving queued/submitted rows.
+            with self._write_lock:
+                while True:
+                    with self._write_tx() as conn:
+                        cur = conn.execute(
+                            """
+                            DELETE FROM candidates
+                            WHERE id IN (
+                                SELECT id FROM candidates
+                                WHERE status = 'discovered' AND source = 'snowball'
+                                LIMIT 25000
+                            )
+                            """
+                        )
+                        batch_deleted = int(cur.rowcount or 0)
+                    removed += batch_deleted
+                    if batch_deleted == 0:
+                        break
+                self._write_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        else:
+            with self._write_lock:
+                for offset in range(0, len(ids_to_delete), 20_000):
+                    chunk = ids_to_delete[offset : offset + 20_000]
+                    placeholders = ",".join("?" for _ in chunk)
+                    with self._write_tx() as conn:
+                        cur = conn.execute(
+                            f"DELETE FROM candidates WHERE status = 'discovered' AND source = 'snowball' AND id IN ({placeholders})",
+                            chunk,
+                        )
+                        removed += int(cur.rowcount or 0)
+                if removed > 0:
+                    self._write_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+
+        return {
+            "total_snowball_discovered": total_discovered_snowball,
+            "would_remove": would_remove,
+            "removed": removed,
+            "remaining_discovered": self.count_discovered(),
+        }
 
     def cleanup_existing_non_indonesia_once(
         self,
