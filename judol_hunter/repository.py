@@ -1,0 +1,616 @@
+"""Thread-safe SQLite WAL repository focused on scraping, verification, deduplication, and batching."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from judol_hunter.canonical import CanonicalResult
+
+
+def utc_now_iso() -> str:
+    """Return current UTC timestamp formatted as ISO-8601 string."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def utc_plus_minutes_iso(minutes: int) -> str:
+    """Return UTC timestamp offset by minutes."""
+    return (datetime.now(timezone.utc) + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateSeed:
+    """Input payload when registering a newly discovered candidate URL."""
+
+    canonical: CanonicalResult
+    source: str
+    source_detail: str = ""
+    parent_id: int | None = None
+    priority_boost: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationRecord:
+    """Result persisted after technical verification and optional AI classification."""
+
+    candidate_id: int
+    status: str  # queued | needs_ai | rejected_local | dead
+    category: str
+    heuristic_score: int
+    ai_confidence: float
+    priority_score: float
+    origin_ip: str
+    judge_reason: str
+    final_url: str
+    http_status: int
+    page_title: str
+    matched_signals: list[str]
+    html_excerpt: str
+
+
+class Repository:
+    """Split-connection SQLite WAL repository preventing SQLITE_BUSY during concurrent scraping."""
+
+    def __init__(self, db_path: Path) -> None:
+        self._db_path = Path(db_path)
+        if str(self._db_path) != ":memory:":
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._write_lock = threading.RLock()
+        self._write_conn = self._open_conn(read_only=False)
+        self._init_schema()
+
+    def _open_conn(self, read_only: bool) -> sqlite3.Connection:
+        if read_only and str(self._db_path) != ":memory:":
+            uri = f"file:{self._db_path.resolve()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=10.0, check_same_thread=False)
+        else:
+            conn = sqlite3.connect(
+                str(self._db_path),
+                timeout=10.0,
+                check_same_thread=False,
+                isolation_level=None,
+            )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        if not read_only:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
+        return conn
+
+    def close(self) -> None:
+        with self._write_lock:
+            self._write_conn.close()
+
+    @contextmanager
+    def _read_conn(self) -> Iterator[sqlite3.Connection]:
+        if str(self._db_path) == ":memory:":
+            with self._write_lock:
+                yield self._write_conn
+            return
+        conn = self._open_conn(read_only=True)
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        with self._write_lock:
+            self._write_conn.execute("BEGIN IMMEDIATE;")
+            try:
+                yield self._write_conn
+                if self._write_conn.in_transaction:
+                    self._write_conn.execute("COMMIT;")
+            except Exception:
+                if self._write_conn.in_transaction:
+                    self._write_conn.execute("ROLLBACK;")
+                raise
+
+    def _init_schema(self) -> None:
+        with self._write_lock:
+            self._write_conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS candidates (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    canonical_key TEXT UNIQUE NOT NULL,
+                    submit_url TEXT NOT NULL,
+                    root_domain TEXT NOT NULL,
+                    subdomain TEXT NOT NULL DEFAULT '',
+                    path TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL,
+                    source_detail TEXT NOT NULL DEFAULT '',
+                    parent_id INTEGER REFERENCES candidates(id) ON DELETE SET NULL,
+                    status TEXT NOT NULL DEFAULT 'discovered',
+                    category TEXT NOT NULL DEFAULT 'unknown',
+                    heuristic_score INTEGER NOT NULL DEFAULT 0,
+                    ai_confidence REAL NOT NULL DEFAULT 0.0,
+                    priority_score REAL NOT NULL DEFAULT 0.0,
+                    origin_ip TEXT NOT NULL DEFAULT '',
+                    page_title TEXT NOT NULL DEFAULT '',
+                    http_status INTEGER NOT NULL DEFAULT 0,
+                    judge_reason TEXT NOT NULL DEFAULT '',
+                    submitted_at TEXT NOT NULL DEFAULT '',
+                    first_seen_at TEXT NOT NULL,
+                    verified_at TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_candidates_queue
+                    ON candidates(status, priority_score DESC, id ASC);
+                CREATE INDEX IF NOT EXISTS idx_candidates_root
+                    ON candidates(root_domain, status);
+
+                CREATE TABLE IF NOT EXISTS evidence (
+                    candidate_id INTEGER PRIMARY KEY REFERENCES candidates(id) ON DELETE CASCADE,
+                    final_url TEXT NOT NULL DEFAULT '',
+                    matched_signals_json TEXT NOT NULL DEFAULT '[]',
+                    html_excerpt TEXT NOT NULL DEFAULT '',
+                    checked_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            cols = {r["name"] for r in self._write_conn.execute("PRAGMA table_info(candidates)")}
+            for col_name, col_def in (
+                ("origin_ip", "TEXT NOT NULL DEFAULT ''"),
+                ("page_title", "TEXT NOT NULL DEFAULT ''"),
+                ("http_status", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in cols:
+                    self._write_conn.execute(f"ALTER TABLE candidates ADD COLUMN {col_name} {col_def}")
+
+    def insert_seeds(self, seeds: list[CandidateSeed]) -> dict[str, int]:
+        """Insert normalized seeds while deduplicating cleanly on canonical_key."""
+        if not seeds:
+            return {"inserted": 0, "duplicates": 0}
+        now = utc_now_iso()
+        inserted = 0
+        duplicates = 0
+        with self._write_tx() as conn:
+            for seed in seeds:
+                if not seed.canonical.ok:
+                    continue
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO candidates (
+                        canonical_key, submit_url, root_domain, subdomain, path,
+                        source, source_detail, parent_id, status, priority_score,
+                        first_seen_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'discovered', ?, ?, ?)
+                    """,
+                    (
+                        seed.canonical.canonical_key,
+                        seed.canonical.submit_url,
+                        seed.canonical.root_domain,
+                        seed.canonical.subdomain,
+                        seed.canonical.path,
+                        seed.source,
+                        seed.source_detail[:200],
+                        seed.parent_id,
+                        seed.priority_boost,
+                        now,
+                        now,
+                    ),
+                )
+                if cur.rowcount > 0:
+                    inserted += 1
+                else:
+                    duplicates += 1
+        return {"inserted": inserted, "duplicates": duplicates}
+
+    def fetch_pending_verification(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Claim a batch of discovered candidates for HTTP verification."""
+        now = utc_now_iso()
+        with self._write_tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, canonical_key, submit_url, root_domain, subdomain, path, source, priority_score
+                FROM candidates
+                WHERE status = 'discovered'
+                ORDER BY priority_score DESC, id ASC
+                LIMIT ?
+                """,
+                (max(1, limit),),
+            ).fetchall()
+            if not rows:
+                return []
+            ids = [r["id"] for r in rows]
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(
+                f"UPDATE candidates SET status = 'verifying', updated_at = ? WHERE id IN ({placeholders})",
+                [now, *ids],
+            )
+            return [dict(r) for r in rows]
+
+    def reset_stuck_verifying(self, older_than_minutes: int = 2) -> int:
+        """Recover candidates stuck in 'verifying' after unexpected process exit."""
+        cutoff = utc_plus_minutes_iso(-older_than_minutes)
+        now = utc_now_iso()
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE candidates
+                SET status = 'discovered', updated_at = ?
+                WHERE status = 'verifying' AND updated_at < ?
+                """,
+                (now, cutoff),
+            )
+            return cur.rowcount
+
+    def save_verification(self, record: VerificationRecord) -> None:
+        """Persist HTTP/heuristic verification results; write temporary evidence only for needs_ai."""
+        now = utc_now_iso()
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE candidates
+                SET status = ?,
+                    category = ?,
+                    heuristic_score = ?,
+                    ai_confidence = ?,
+                    priority_score = ?,
+                    origin_ip = ?,
+                    page_title = ?,
+                    http_status = ?,
+                    judge_reason = ?,
+                    verified_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    record.status,
+                    record.category,
+                    record.heuristic_score,
+                    record.ai_confidence,
+                    record.priority_score,
+                    record.origin_ip[:45],
+                    record.page_title[:300],
+                    record.http_status,
+                    record.judge_reason[:500],
+                    now,
+                    now,
+                    record.candidate_id,
+                ),
+            )
+            if record.status == "needs_ai":
+                conn.execute(
+                    """
+                    INSERT INTO evidence (
+                        candidate_id, final_url, matched_signals_json, html_excerpt, checked_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(candidate_id) DO UPDATE SET
+                        final_url = excluded.final_url,
+                        matched_signals_json = excluded.matched_signals_json,
+                        html_excerpt = excluded.html_excerpt,
+                        checked_at = excluded.checked_at
+                    """,
+                    (
+                        record.candidate_id,
+                        record.final_url[:500],
+                        json.dumps(record.matched_signals),
+                        record.html_excerpt[:1500],
+                        now,
+                    ),
+                )
+
+    def fetch_needs_ai(self, limit: int = 10) -> list[dict[str, Any]]:
+        """Fetch candidates awaiting LLM batch classification."""
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT c.id, c.canonical_key, c.submit_url, c.root_domain, c.category,
+                       c.source, c.verified_at, c.heuristic_score, c.priority_score,
+                       c.page_title, e.final_url, e.matched_signals_json, e.html_excerpt
+                FROM candidates c
+                LEFT JOIN evidence e ON e.candidate_id = c.id
+                WHERE c.status = 'needs_ai'
+                ORDER BY c.heuristic_score DESC, c.id ASC
+                LIMIT ?
+                """,
+                (max(1, limit),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def apply_ai_decision(
+        self,
+        candidate_id: int,
+        status: str,
+        category: str,
+        confidence: float,
+        reason: str,
+    ) -> None:
+        """Update candidate status after AI classification."""
+        now = utc_now_iso()
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT priority_score FROM candidates WHERE id = ?",
+                (candidate_id,),
+            ).fetchone()
+            base_prio = float(row["priority_score"]) if row else 0.0
+            new_prio = base_prio + (confidence * 25.0)
+            conn.execute(
+                """
+                UPDATE candidates
+                SET status = ?,
+                    category = ?,
+                    ai_confidence = ?,
+                    priority_score = ?,
+                    judge_reason = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    status,
+                    category,
+                    confidence,
+                    new_prio,
+                    reason[:500],
+                    now,
+                    candidate_id,
+                ),
+            )
+
+    def pop_batch_for_submit(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Atomically take up to `limit` diverse queued URLs and mark them as submitted."""
+        capped_limit = max(1, min(20, limit))
+        now = utc_now_iso()
+        with self._write_tx() as conn:
+            rows = conn.execute(
+                """
+                WITH ranked AS (
+                    SELECT
+                        id, canonical_key, submit_url, root_domain, category,
+                        priority_score, heuristic_score, source, page_title,
+                        ROW_NUMBER() OVER (PARTITION BY root_domain ORDER BY priority_score DESC, id ASC) AS root_rank
+                    FROM candidates
+                    WHERE status = 'queued'
+                )
+                SELECT id, canonical_key, submit_url, root_domain, category,
+                       priority_score, heuristic_score, source, page_title
+                FROM ranked
+                ORDER BY root_rank ASC, priority_score DESC, id ASC
+                LIMIT ?
+                """,
+                (capped_limit,),
+            ).fetchall()
+            if not rows:
+                return []
+            ids = [int(r["id"]) for r in rows]
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(
+                f"UPDATE candidates SET status = 'submitted', submitted_at = ?, updated_at = ? WHERE id IN ({placeholders})",
+                [now, now, *ids],
+            )
+            return [dict(r) for r in rows]
+
+    def undo_batch(self, candidate_ids: list[int]) -> int:
+        """Restore a recently popped batch back to the ready queue."""
+        clean_ids = [int(cid) for cid in candidate_ids]
+        if not clean_ids:
+            return 0
+        now = utc_now_iso()
+        placeholders = ",".join("?" for _ in clean_ids)
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                f"""
+                UPDATE candidates
+                SET status = 'queued', submitted_at = '', updated_at = ?
+                WHERE status = 'submitted' AND id IN ({placeholders})
+                """,
+                [now, *clean_ids],
+            )
+            return cur.rowcount
+
+    def reject_candidate(self, candidate_id: int) -> bool:
+        """Remove a single candidate from the ready results table."""
+        return self.reject_candidate_with_key(candidate_id) is not None
+
+    def reject_candidate_with_key(self, candidate_id: int) -> str | None:
+        """Reject a ready result and return its canonical key after the transaction commits."""
+        now = utc_now_iso()
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT canonical_key FROM candidates WHERE id = ? AND status = 'queued'",
+                (candidate_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            cur = conn.execute(
+                """
+                UPDATE candidates
+                SET status = 'rejected_local',
+                    judge_reason = 'Dihapus operator dari hasil scraping',
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (now, candidate_id),
+            )
+            return str(row["canonical_key"]) if cur.rowcount > 0 else None
+
+    def list_ready_candidates(
+        self,
+        limit: int = 100,
+        category: str = "",
+        source: str = "",
+    ) -> list[dict[str, Any]]:
+        """List verified queued candidates ordered by priority for the results table."""
+        allowed_cats = {"judol", "phishing", "pinjol", "compromised", "unknown"}
+        clauses = ["status = 'queued'"]
+        params: list[Any] = []
+        clean_cat = category.strip().lower()
+        if clean_cat and clean_cat in allowed_cats:
+            clauses.append("category = ?")
+            params.append(clean_cat)
+        clean_src = source.strip()
+        if clean_src:
+            clauses.append("source = ?")
+            params.append(clean_src[:50])
+
+        where_sql = " AND ".join(clauses)
+        params.append(max(1, min(500, limit)))
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT id, canonical_key, submit_url, root_domain, category,
+                       source, heuristic_score, priority_score, verified_at,
+                       page_title, http_status
+                FROM candidates
+                WHERE {where_sql}
+                ORDER BY priority_score DESC, id DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_ready_or_submitted_for_sink(self) -> list[dict[str, Any]]:
+        """Fetch verified/submitted rows for initial CSV backfill."""
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, canonical_key, submit_url, category, heuristic_score,
+                       source, verified_at, page_title
+                FROM candidates
+                WHERE status IN ('queued', 'submitted')
+                ORDER BY id ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def purge_evidence(self, candidate_ids: list[int]) -> int:
+        """Delete temporary evidence rows once items leave the needs_ai stage."""
+        clean_ids = [int(cid) for cid in candidate_ids]
+        if not clean_ids:
+            return 0
+        deleted = 0
+        with self._write_lock:
+            with self._write_tx() as conn:
+                for offset in range(0, len(clean_ids), 400):
+                    chunk = clean_ids[offset : offset + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    cur = conn.execute(f"DELETE FROM evidence WHERE candidate_id IN ({placeholders})", chunk)
+                    deleted += cur.rowcount
+            self._write_conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+        return deleted
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self._read_conn() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        now = utc_now_iso()
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, value, now),
+            )
+
+    def exclude_urls(self, items: list[CanonicalResult]) -> dict[str, int]:
+        """Mark or pre-insert URLs as excluded so already-submitted links never re-enter the queue."""
+        if not items:
+            return {"excluded_existing": 0, "excluded_new": 0}
+        now = utc_now_iso()
+        excluded_existing = 0
+        excluded_new = 0
+        with self._write_tx() as conn:
+            for canon in items:
+                if not canon.ok:
+                    continue
+                cur = conn.execute(
+                    """
+                    UPDATE candidates
+                    SET status = 'excluded',
+                        judge_reason = 'Dikecualikan via Exclude List',
+                        updated_at = ?
+                    WHERE canonical_key = ? AND status != 'submitted'
+                    """,
+                    (now, canon.canonical_key),
+                )
+                if cur.rowcount > 0:
+                    excluded_existing += 1
+                    continue
+                ins = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO candidates (
+                        canonical_key, submit_url, root_domain, subdomain, path,
+                        source, status, judge_reason, first_seen_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'exclude_list', 'excluded', 'Dikecualikan via Exclude List', ?, ?)
+                    """,
+                    (
+                        canon.canonical_key,
+                        canon.submit_url,
+                        canon.root_domain,
+                        canon.subdomain,
+                        canon.path,
+                        now,
+                        now,
+                    ),
+                )
+                if ins.rowcount > 0:
+                    excluded_new += 1
+        return {"excluded_existing": excluded_existing, "excluded_new": excluded_new}
+
+    def get_candidate_ips_for_pivot(self, limit: int = 40) -> list[str]:
+        """Return distinct origin IPs from recent verified candidates for passive IP pivoting."""
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT origin_ip
+                FROM candidates
+                WHERE status IN ('queued', 'submitted')
+                  AND category IN ('judol', 'phishing', 'pinjol')
+                  AND origin_ip != ''
+                ORDER BY verified_at DESC, id DESC
+                LIMIT ?
+                """,
+                (max(1, limit),),
+            ).fetchall()
+            return [str(r["origin_ip"]) for r in rows]
+
+    def get_stats(self) -> dict[str, Any]:
+        """Compute funnel, category, and source metrics."""
+        with self._read_conn() as conn:
+            status_rows = conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM candidates GROUP BY status"
+            ).fetchall()
+            by_status = {r["status"]: int(r["cnt"]) for r in status_rows}
+
+            category_rows = conn.execute(
+                "SELECT category, COUNT(*) AS cnt FROM candidates WHERE status IN ('queued','submitted') GROUP BY category"
+            ).fetchall()
+            by_category = {r["category"]: int(r["cnt"]) for r in category_rows}
+
+            source_rows = conn.execute(
+                """
+                SELECT source,
+                       COUNT(*) AS total,
+                       SUM(CASE WHEN status IN ('queued','submitted') THEN 1 ELSE 0 END) AS ready_or_sent
+                FROM candidates
+                GROUP BY source
+                ORDER BY ready_or_sent DESC, total DESC
+                """
+            ).fetchall()
+
+            return {
+                "total_candidates": sum(by_status.values()),
+                "by_status": by_status,
+                "by_category": by_category,
+                "sources": [dict(r) for r in source_rows],
+            }

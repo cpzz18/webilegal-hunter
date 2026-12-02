@@ -1,0 +1,499 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Judol Hunter</title>
+  <style>
+    :root {
+      --bg: #0c1117;
+      --surface: #141c26;
+      --surface-alt: #1a2431;
+      --border: #263445;
+      --ink: #e6edf3;
+      --muted: #8b9bb0;
+      --ok: #22c55e;
+      --ok-dim: rgba(34, 197, 94, 0.14);
+      --warn: #f59e0b;
+      --warn-dim: rgba(245, 158, 11, 0.14);
+      --bad: #ef4444;
+      --accent: #38bdf8;
+      --mono: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace;
+      --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: 14px; line-height: 1.5; }
+    .wrap { max-width: 1400px; margin: 0 auto; padding: 16px; }
+    .topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 12px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 14px;
+    }
+    .brand { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .brand h1 { font-size: 17px; margin: 0; font-weight: 700; letter-spacing: -0.01em; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px;
+      font-size: 12px; font-weight: 600; border: 1px solid var(--border); background: var(--surface-alt); color: var(--muted);
+    }
+    .pill.is-ok { color: var(--ok); border-color: rgba(34,197,94,.4); background: var(--ok-dim); }
+    .pill.is-warn { color: var(--warn); border-color: rgba(245,158,11,.4); background: var(--warn-dim); }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    select, input, textarea, button {
+      font: inherit; color: var(--ink); background: var(--surface-alt); border: 1px solid var(--border); border-radius: 7px; padding: 7px 11px;
+    }
+    select:focus, input:focus, textarea:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+    button { cursor: pointer; font-weight: 600; transition: background .12s ease; }
+    button:hover:not(:disabled) { background: #223042; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { background: #15803d; border-color: #16a34a; color: #fff; }
+    .btn-primary:hover:not(:disabled) { background: #16a34a; }
+    .btn-accent { background: #0369a1; border-color: #0284c7; color: #fff; }
+    .btn-accent:hover:not(:disabled) { background: #0284c7; }
+    .btn-danger { background: #7f1d1d; border-color: #dc2626; color: #fee2e2; }
+    .btn-danger:hover:not(:disabled) { background: #991b1b; }
+    .btn-xs { padding: 4px 8px; font-size: 12px; }
+
+    .metrics { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 14px; }
+    @media (max-width: 900px) { .metrics { grid-template-columns: repeat(2, 1fr); } }
+    .metric { background: var(--surface); border: 1px solid var(--border); border-radius: 9px; padding: 10px 13px; }
+    .metric-label { color: var(--muted); font-size: 12px; }
+    .metric-val { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
+    .warnings { margin: -2px 0 14px; padding: 10px 13px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); }
+    .warnings[hidden] { display: none; }
+    .warning-item { padding: 5px 8px; border-left: 3px solid var(--warn); background: var(--warn-dim); color: var(--ink); }
+    .warning-item + .warning-item { margin-top: 6px; }
+    .warning-item.is-error { border-left-color: var(--bad); background: rgba(239, 68, 68, .14); }
+
+    .grid { display: grid; grid-template-columns: 1.4fr 1fr; gap: 14px; align-items: start; }
+    @media (max-width: 980px) { .grid { grid-template-columns: 1fr; } }
+
+    .stack { display: flex; flex-direction: column; gap: 14px; }
+    .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 15px; }
+    .panel-head {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+      margin-bottom: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--border);
+    }
+    .panel-title { font-size: 15px; font-weight: 700; margin: 0; }
+    .submeta { color: var(--muted); font-size: 12px; }
+    .mono { font-family: var(--mono); font-size: 12.5px; word-break: break-all; }
+
+    .cooldown-wrap { margin: 8px 0 12px; background: var(--surface-alt); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; display: none; }
+    .cooldown-wrap.is-active { display: block; }
+    .cooldown-bar { height: 6px; background: #1e293b; border-radius: 999px; overflow: hidden; margin-top: 6px; }
+    .cooldown-fill { height: 100%; width: 0%; background: var(--ok); transition: width .1s linear; }
+
+    .results-scroll { max-height: 580px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; }
+    table.results-tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    table.results-tbl th, table.results-tbl td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    table.results-tbl th { background: var(--surface-alt); color: var(--muted); position: sticky; top: 0; font-weight: 600; }
+    table.results-tbl tr:last-child td { border-bottom: 0; }
+
+    textarea { width: 100%; min-height: 82px; resize: vertical; font-family: var(--mono); font-size: 12.5px; }
+    .toast {
+      position: fixed; right: 16px; bottom: 16px; background: var(--surface-alt); border: 1px solid var(--accent);
+      color: var(--ink); padding: 9px 14px; border-radius: 8px; font-size: 13px; box-shadow: 0 8px 24px rgba(0,0,0,.45); display: none; z-index: 40;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <div class="brand">
+        <h1>Judol Hunter</h1>
+        <span class="pill" id="worker-pill">Verifier: Off</span>
+        <span class="pill" id="collector-pill">Auto-Scraper: Off</span>
+        <span class="pill" id="proxy-pill">Proxy: Direct</span>
+      </div>
+      <div class="controls">
+        <button id="btn-start-workers" class="btn-accent" type="button">Start Auto-Scraper</button>
+        <button id="btn-stop-workers" type="button">Stop</button>
+        <button id="btn-pop-20" class="btn-primary" type="button">Copy 20 Link Berikutnya</button>
+        <button id="btn-undo-pop" type="button" disabled>Undo 20</button>
+        <a href="/api/export/csv" style="text-decoration:none"><button type="button">Download CSV (Excel)</button></a>
+        <a href="/api/export/txt" style="text-decoration:none"><button type="button">Download TXT (Per 20 Link)</button></a>
+      </div>
+    </header>
+
+    <section class="metrics" aria-label="Statistik Scraper">
+      <div class="metric"><div class="metric-label">Antre Cek</div><div class="metric-val" id="m-pending">0</div></div>
+      <div class="metric"><div class="metric-label">Siap Submit</div><div class="metric-val" style="color:var(--ok)" id="m-queued">0</div></div>
+      <div class="metric"><div class="metric-label">Tersimpan di CSV/TXT</div><div class="metric-val" style="color:var(--ok)" id="m-csv">0</div></div>
+      <div class="metric"><div class="metric-label">Sudah Diambil (Batch)</div><div class="metric-val" style="color:var(--accent)" id="m-submitted">0</div></div>
+      <div class="metric"><div class="metric-label">Ditolak / Mati / Exclude</div><div class="metric-val" id="m-dropped">0</div></div>
+    </section>
+
+    <section class="warnings" id="warning-panel" aria-live="polite" aria-label="Peringatan" hidden></section>
+
+    <div class="cooldown-wrap" id="cooldown-box">
+      <div style="display:flex;justify-content:space-between;font-size:12px">
+        <span id="cooldown-text">Batch 20 link tersalin</span>
+        <span class="mono" id="cooldown-timer">3.0s</span>
+      </div>
+      <div class="cooldown-bar"><div class="cooldown-fill" id="cooldown-fill"></div></div>
+    </div>
+
+    <main class="grid">
+      <section class="panel" aria-label="Hasil Scraping Valid">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">Link Valid Siap Submit</h2>
+            <div class="submeta" id="file-paths">Auto-append aktif ke data/ready_links.csv &amp; data/ready_links.txt (jeda tiap 20 link).</div>
+          </div>
+          <div class="controls">
+            <select id="results-cat">
+              <option value="">Semua Kategori</option>
+              <option value="judol">Judol</option>
+              <option value="phishing">Phishing</option>
+              <option value="pinjol">Pinjol</option>
+              <option value="compromised">Compromised Path</option>
+            </select>
+            <button id="btn-refresh-results" type="button" class="btn-xs">Refresh</button>
+          </div>
+        </div>
+
+        <div class="results-scroll">
+          <table class="results-tbl">
+            <thead>
+              <tr>
+                <th>Link Target</th>
+                <th>Kategori / Sumber</th>
+                <th>Judul &amp; Skor</th>
+                <th>Aksi</th>
+              </tr>
+            </thead>
+            <tbody id="results-tbody">
+              <tr><td colspan="4" class="submeta">Memuat hasil...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <div class="stack">
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">Scraper &amp; Status AI Failover</h2>
+              <div class="submeta">Urutan AI: DeepSeek &rarr; Gemini &rarr; 9Router &rarr; Grok</div>
+            </div>
+            <button id="btn-run-scrape" class="btn-accent" type="button">Scan Sekarang</button>
+          </div>
+          <textarea id="custom-queries" style="min-height:60px" placeholder='Query urlscan.io kustom (opsional, 1/baris; kosong = pakai 21 query bawaan)'></textarea>
+          <div class="submeta" id="scrape-result" style="margin-top:6px"></div>
+          <div id="ai-stats" class="submeta" style="margin-top:8px"></div>
+          <div id="source-stats" class="submeta" style="margin-top:8px"></div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head" style="margin-bottom:8px;padding-bottom:6px">
+            <div>
+              <h2 class="panel-title">Opsional: Cek Duplikat 1–4 Link Google Sheet</h2>
+              <div class="submeta">Kosongkan jika ingin 100% lokal (tanpa akses Google Sheets).</div>
+            </div>
+            <button id="btn-save-sheets" type="button" class="btn-accent btn-xs">Simpan &amp; Sync</button>
+          </div>
+          <textarea id="sheet-urls" style="min-height:76px" placeholder="https://docs.google.com/spreadsheets/d/ID_SHEET_1/edit?usp=sharing&#10;https://docs.google.com/spreadsheets/d/ID_SHEET_2/edit"></textarea>
+          <div class="submeta" id="sheet-result" style="margin-top:6px"></div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head" style="margin-bottom:8px;padding-bottom:6px">
+            <h2 class="panel-title">Tambah Seed / Exclude Manual</h2>
+          </div>
+          <textarea id="seed-input" style="min-height:68px" placeholder="Paste seed/bio-link (heylink, linktr, s.id, dll.)"></textarea>
+          <div class="controls" style="margin-top:6px;justify-content:space-between">
+            <span class="submeta" id="seed-result"></span>
+            <button id="btn-submit-seeds" class="btn-accent btn-xs" type="button">Tambah Seed</button>
+          </div>
+          <textarea id="exclude-input" style="min-height:68px;margin-top:10px" placeholder="Paste daftar link rekan tim untuk di-exclude lokal..."></textarea>
+          <div class="controls" style="margin-top:6px;justify-content:space-between">
+            <span class="submeta" id="exclude-result"></span>
+            <button id="btn-submit-exclude" class="btn-danger btn-xs" type="button">Kecualikan Link</button>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const state = { lastPoppedIds: [], cooldownTimerId: null, sheetsLoaded: false };
+    const $ = (id) => document.getElementById(id);
+
+    function showToast(msg) {
+      const el = $("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(el._hideTimer);
+      el._hideTimer = setTimeout(() => { el.style.display = "none"; }, 3000);
+    }
+
+    async function api(path, opts = {}) {
+      const resp = await fetch(path, {
+        headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+        ...opts,
+      });
+      const payload = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(payload.detail || `HTTP ${resp.status}`);
+      return payload.data;
+    }
+
+    function startCooldownTimer(count) {
+      const box = $("cooldown-box");
+      const fill = $("cooldown-fill");
+      const timerTxt = $("cooldown-timer");
+      const label = $("cooldown-text");
+      box.classList.add("is-active");
+      clearInterval(state.cooldownTimerId);
+      const start = performance.now();
+      const duration = 3000;
+      state.cooldownTimerId = setInterval(() => {
+        const elapsed = performance.now() - start;
+        const pct = Math.min(100, (elapsed / duration) * 100);
+        const rem = Math.max(0, (duration - elapsed) / 1000);
+        fill.style.width = `${pct}%`;
+        timerTxt.textContent = `${rem.toFixed(1)}s`;
+        if (elapsed >= duration) {
+          clearInterval(state.cooldownTimerId);
+          label.textContent = `${count} link tersalin & siap ambil batch berikutnya`;
+        } else {
+          label.textContent = `${count} link tersalin — tunggu jeda form 3 detik...`;
+        }
+      }, 60);
+    }
+
+    async function loadReadyResults() {
+      try {
+        const cat = encodeURIComponent($("results-cat").value);
+        const data = await api(`/api/results?limit=120&category=${cat}`);
+        const tbody = $("results-tbody");
+        tbody.textContent = "";
+        const items = data.items || [];
+        if (!items.length) {
+          const tr = document.createElement("tr");
+          const td = document.createElement("td");
+          td.colSpan = 4;
+          td.className = "submeta";
+          td.textContent = "Belum ada link siap submit untuk filter ini.";
+          tr.appendChild(td);
+          tbody.appendChild(tr);
+          return;
+        }
+        for (const it of items) {
+          const tr = document.createElement("tr");
+          const tdUrl = document.createElement("td");
+          const urlDiv = document.createElement("div");
+          urlDiv.className = "mono";
+          urlDiv.textContent = it.submit_url;
+          tdUrl.appendChild(urlDiv);
+
+          const tdCat = document.createElement("td");
+          tdCat.textContent = `${it.category}\n(${it.source})`;
+          tdCat.style.whiteSpace = "pre-line";
+
+          const tdTitle = document.createElement("td");
+          const tDiv = document.createElement("div");
+          tDiv.textContent = (it.page_title || "-").slice(0, 75);
+          const sDiv = document.createElement("div");
+          sDiv.className = "submeta";
+          sDiv.textContent = `Skor ${it.heuristic_score} • HTTP ${it.http_status || 0}`;
+          tdTitle.appendChild(tDiv);
+          tdTitle.appendChild(sDiv);
+
+          const tdAct = document.createElement("td");
+          const wrap = document.createElement("div");
+          wrap.className = "controls";
+          const btnCopy = document.createElement("button");
+          btnCopy.type = "button";
+          btnCopy.className = "btn-xs";
+          btnCopy.textContent = "Copy";
+          btnCopy.onclick = async () => {
+            await navigator.clipboard.writeText(it.submit_url);
+            showToast(`Disalin: ${it.canonical_key}`);
+          };
+          const btnDel = document.createElement("button");
+          btnDel.type = "button";
+          btnDel.className = "btn-xs btn-danger";
+          btnDel.textContent = "Hapus";
+          btnDel.onclick = async () => {
+            await api(`/api/results/${it.id}`, { method: "DELETE" });
+            refreshAll();
+          };
+          wrap.appendChild(btnCopy);
+          wrap.appendChild(btnDel);
+          tdAct.appendChild(wrap);
+
+          tr.appendChild(tdUrl);
+          tr.appendChild(tdCat);
+          tr.appendChild(tdTitle);
+          tr.appendChild(tdAct);
+          tbody.appendChild(tr);
+        }
+      } catch (_) {}
+    }
+
+    async function refreshStats() {
+      try {
+        const data = await api("/api/stats");
+        const st = data.stats;
+        const bs = st.by_status || {};
+        const w = data.workers || {};
+
+        $("m-pending").textContent = (bs.discovered || 0) + (bs.verifying || 0) + (bs.needs_ai || 0);
+        $("m-queued").textContent = bs.queued || 0;
+        $("m-csv").textContent = w.csv_count ?? 0;
+        $("m-submitted").textContent = bs.submitted || 0;
+        $("m-dropped").textContent = (bs.rejected_local || 0) + (bs.dead || 0) + (bs.excluded || 0);
+
+        $("worker-pill").textContent = `Verifier: ${w.verifier_running ? "ON" : "Off"}`;
+        $("worker-pill").className = `pill ${w.verifier_running ? "is-ok" : ""}`;
+        $("collector-pill").textContent = `Auto-Scraper: ${w.collectors_running ? "ON" : "Off"}`;
+        $("collector-pill").className = `pill ${w.collectors_running ? "is-ok" : ""}`;
+        $("proxy-pill").textContent = `Proxy: ${data.proxy_configured ? "Configured" : "Direct"}`;
+        $("proxy-pill").className = `pill ${data.proxy_configured ? "is-ok" : "is-warn"}`;
+
+        if (!state.sheetsLoaded) {
+          $("sheet-urls").value = (data.sheet_urls || []).join("\n");
+          state.sheetsLoaded = true;
+        }
+
+        const aiBox = $("ai-stats");
+        aiBox.textContent = "";
+        const providers = data.ai_providers || [];
+        if (!providers.length) {
+          aiBox.textContent = "AI Failover: tidak ada API key terpasang (mode deterministik murni).";
+        } else {
+          providers.forEach((pr, idx) => {
+            const line = document.createElement("div");
+            const condition = pr.disabled ? ` [mati: ${pr.last_error}]` : pr.cooling_down ? ` [cooldown ${pr.cooldown_remaining_s}s]` : "";
+            line.textContent = `#${idx + 1} ${pr.name} (${pr.model}, ${pr.api_key_masked}): ok=${pr.success_count}, failover=${pr.failover_count}${condition}${pr.hint ? ` — ${pr.hint}` : ""}`;
+            aiBox.appendChild(line);
+          });
+        }
+
+        const warningPanel = $("warning-panel");
+        warningPanel.textContent = "";
+        const warnings = data.warnings || [];
+        warningPanel.hidden = warnings.length === 0;
+        for (const warning of warnings) {
+          const item = document.createElement("div");
+          item.className = `warning-item${warning.level === "error" ? " is-error" : ""}`;
+          item.textContent = warning.message;
+          warningPanel.appendChild(item);
+        }
+
+        const srcBox = $("source-stats");
+        srcBox.textContent = "";
+        for (const s of (st.sources || [])) {
+          const line = document.createElement("div");
+          line.textContent = `${s.source}: total ${s.total} | valid ${s.ready_or_sent}`;
+          srcBox.appendChild(line);
+        }
+      } catch (_) {}
+    }
+
+    function refreshAll() {
+      refreshStats();
+      loadReadyResults();
+    }
+
+    function wireEvents() {
+      $("results-cat").addEventListener("change", loadReadyResults);
+      $("btn-refresh-results").addEventListener("click", loadReadyResults);
+
+      $("btn-pop-20").addEventListener("click", async () => {
+        const data = await api("/api/batch/pop", { method: "POST", body: JSON.stringify({ limit: 20 }) });
+        const items = data.items || [];
+        if (!items.length) return showToast("Belum ada link siap submit");
+        state.lastPoppedIds = items.map((i) => i.id);
+        $("btn-undo-pop").disabled = false;
+        await navigator.clipboard.writeText(items.map((i) => i.submit_url).join("\n"));
+        startCooldownTimer(items.length);
+        refreshAll();
+      });
+
+      $("btn-undo-pop").addEventListener("click", async () => {
+        if (!state.lastPoppedIds.length) return;
+        const res = await api("/api/batch/undo", { method: "POST", body: JSON.stringify({ ids: state.lastPoppedIds }) });
+        state.lastPoppedIds = [];
+        $("btn-undo-pop").disabled = true;
+        refreshAll();
+        showToast(`${res.restored} link dikembalikan ke antrean`);
+      });
+
+      $("btn-run-scrape").addEventListener("click", async () => {
+        const custom = $("custom-queries").value.split("\n").map((s) => s.trim()).filter(Boolean);
+        $("btn-run-scrape").disabled = true;
+        showToast("Menjalankan urlscan + IP Pivot...");
+        try {
+          const res = await api("/api/scrape/run", {
+            method: "POST",
+            body: JSON.stringify({ sources: ["urlscan", "pivots"], custom_queries: custom }),
+          });
+          const ins = (res.urlscan?.inserted || 0) + (res.ip_pivots?.inserted || 0);
+          $("scrape-result").textContent = `Selesai: ${ins} kandidat baru masuk antrean verifikasi.`;
+          refreshAll();
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          $("btn-run-scrape").disabled = false;
+        }
+      });
+
+      $("btn-save-sheets").addEventListener("click", async () => {
+        const urls = $("sheet-urls").value.split("\n").map((s) => s.trim()).filter(Boolean).slice(0, 4);
+        $("btn-save-sheets").disabled = true;
+        try {
+          const res = await api("/api/sheets/config", { method: "POST", body: JSON.stringify({ urls }) });
+          if (!res.urls.length) {
+            $("sheet-result").textContent = "Mode 100% lokal aktif (tidak ada Google Sheet disinkronkan).";
+          } else {
+            const s = res.sync || {};
+            $("sheet-result").textContent = `Tersinkron ${s.synced_sheets || 0}/${res.urls.length} sheet | Ditemukan ${s.found_urls || 0} URL | Dicegah duplikat: ${(s.excluded_existing || 0) + (s.excluded_new || 0)}`;
+          }
+          refreshAll();
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          $("btn-save-sheets").disabled = false;
+        }
+      });
+
+      $("btn-submit-seeds").addEventListener("click", async () => {
+        const text = $("seed-input").value.trim();
+        if (!text) return;
+        const res = await api("/api/seeds", { method: "POST", body: JSON.stringify({ text, source: "manual_seed" }) });
+        $("seed-input").value = "";
+        $("seed-result").textContent = `Masuk: ${res.inserted} baru | Duplikat: ${res.duplicates}`;
+        refreshAll();
+      });
+
+      $("btn-submit-exclude").addEventListener("click", async () => {
+        const text = $("exclude-input").value.trim();
+        if (!text) return;
+        const res = await api("/api/exclude", { method: "POST", body: JSON.stringify({ text }) });
+        $("exclude-input").value = "";
+        $("exclude-result").textContent = `Dikecualikan: ${res.excluded_existing} antrean + ${res.excluded_new} dicegah.`;
+        refreshAll();
+      });
+
+      $("btn-start-workers").addEventListener("click", async () => {
+        await api("/api/workers/start", { method: "POST", body: JSON.stringify({ enable_verifier: true, enable_collectors: true }) });
+        refreshStats();
+        showToast("Auto-Scraper + Verifier aktif");
+      });
+
+      $("btn-stop-workers").addEventListener("click", async () => {
+        await api("/api/workers/stop", { method: "POST" });
+        refreshStats();
+        showToast("Worker dihentikan");
+      });
+    }
+
+    (function boot() {
+      wireEvents();
+      refreshAll();
+      setInterval(refreshAll, 5000);
+    })();
+  </script>
+</body>
+</html>
