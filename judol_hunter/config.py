@@ -52,6 +52,9 @@ class Config:
     scrape_interval_minutes: int = 15
     urlscan_api_key: str = ""
     urlscan_api_keys: tuple[str, ...] = field(default_factory=tuple)
+    team_name: str = "Tim Hackathon 303"
+    team_contact: str = ""
+    dossier_dir: Path = Path("data/dossiers")
     ai_batch_size: int = 10
     ai_providers: tuple[AIProviderConfig, ...] = field(default_factory=tuple)
 
@@ -151,6 +154,13 @@ def _build_ai_providers() -> tuple[AIProviderConfig, ...]:
 
     shorthands = [
         (
+            "netra",
+            os.environ.get("NETRA_BASE_URL", "").strip() or "https://api.netra.sh/v1",
+            os.environ.get("NETRA_API_KEY", "").strip(),
+            _split_models(os.environ.get("NETRA_MODEL", ""), "deepseek/deepseek-v4.1-flash:uncensored"),
+            35.0,
+        ),
+        (
             "deepseek",
             os.environ.get("DEEPSEEK_BASE_URL", "").strip() or "https://api.deepseek.com/v1",
             os.environ.get("DEEPSEEK_API_KEY", "").strip(),
@@ -233,6 +243,9 @@ def load_config(env_path: Path | None = Path(".env")) -> Config:
         scrape_interval_minutes=_parse_int("HUNTER_SCRAPE_INTERVAL_MIN", 15, 2, 120),
         urlscan_api_key=urlscan_keys[0] if urlscan_keys else "",
         urlscan_api_keys=urlscan_keys,
+        team_name=os.environ.get("HUNTER_TEAM_NAME", "Tim Hackathon 303").strip() or "Tim Hackathon 303",
+        team_contact=os.environ.get("HUNTER_TEAM_CONTACT", "").strip(),
+        dossier_dir=Path(os.environ.get("HUNTER_DOSSIER_DIR", "data/dossiers").strip() or "data/dossiers"),
         ai_batch_size=_parse_int("HUNTER_AI_BATCH_SIZE", 10, 1, 20),
         ai_providers=_build_ai_providers(),
     )

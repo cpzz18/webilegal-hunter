@@ -15,9 +15,13 @@ from pydantic import BaseModel, Field
 
 from judol_hunter.config import Config
 from judol_hunter.domain.canonical import extract_urls_from_text, normalize_url
+from judol_hunter.domain.dossier_guard import evaluate_dossier_guard
+from judol_hunter.domain.fingerprint import ITEM_CATALOG, calculate_cluster_score, normalize_seed_domain
 from judol_hunter.services.ai_judge import MultiProviderAIJudge
 from judol_hunter.services.collectors import ingest_text_blob
 from judol_hunter.services.coordinator import WorkerCoordinator
+from judol_hunter.services.dossier_builder import DossierBuilder
+from judol_hunter.services.investigator import DomainInvestigator
 from judol_hunter.services.verifier import WebVerifier
 from judol_hunter.storage.csv_sink import ReadyFileSink, to_gsheet_csv_url
 from judol_hunter.storage.repository import Repository
@@ -59,6 +63,34 @@ class WorkerToggleRequest(BaseModel):
     enable_verifier: bool = True
 
 
+class ClusterScanRequest(BaseModel):
+    limit: int = Field(default=35, ge=5, le=120)
+
+
+class InvestigateRequest(BaseModel):
+    seed_domain: str = Field(min_length=3, max_length=255)
+
+
+class AbuseTicketInput(BaseModel):
+    jalur: str = Field(default="Abuse registrar", max_length=60)
+    tujuan: str = Field(default="", max_length=120)
+    ref_id: str = Field(default="", max_length=120)
+    status: str = Field(default="Terkirim", max_length=60)
+
+
+class DossierBuildRequest(BaseModel):
+    submission_id: str = Field(default="", max_length=40)
+    seed_domain: str = Field(min_length=3, max_length=255)
+    category_claim: str = Field(default="judol", max_length=32)
+    selected_codes: list[str] = Field(min_length=1, max_length=40)
+    cluster_claim: list[str] | None = None
+    abuse_tickets: list[AbuseTicketInput] | None = None
+    screenshots_b64: dict[str, str] = Field(default_factory=dict)
+    investigation: dict[str, Any] = Field(default_factory=dict)
+    summary_override: str = Field(default="", max_length=2500)
+    non_claimed_notes: str = Field(default="", max_length=1200)
+
+
 def _envelope(data: Any = None, message: str = "OK") -> dict[str, Any]:
     return {"status": "success", "message": message, "data": data}
 
@@ -81,7 +113,20 @@ def create_app(
     )
     ai_judge = MultiProviderAIJudge(config.ai_providers)
     coordinator = WorkerCoordinator(config, db_repo, verifier, ai_judge, file_sink)
+    investigator = DomainInvestigator(
+        repo=db_repo,
+        ai_judge=ai_judge,
+        urlscan_pool=coordinator._urlscan_pool,
+        proxy_url=config.proxy_url,
+        timeout_seconds=max(10.0, config.http_timeout),
+    )
+    dossier_builder = DossierBuilder(config)
     cached_index_html = _WEB_INDEX.read_text(encoding="utf-8") if _WEB_INDEX.is_file() else ""
+
+    netra_configured = any(
+        (p.provider_group == "netra" or "netra.sh" in p.base_url.lower()) and bool(p.api_key.strip())
+        for p in config.ai_providers
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -114,6 +159,7 @@ def create_app(
             if catalog_task is not None:
                 catalog_task.cancel()
                 await asyncio.gather(catalog_task, return_exceptions=True)
+            await investigator.aclose()
             await verifier.aclose()
             await ai_judge.aclose()
             if repo is None:
@@ -280,7 +326,216 @@ def create_app(
         file_sink.remove_keys(keys)
         return _envelope(result, message="Exclude list diterapkan")
 
+    @app.get("/api/dossiers/quota")
+    async def dossier_quota() -> dict[str, Any]:
+        quota = await asyncio.to_thread(db_repo.get_competition_quota_status)
+        existing_rows = await asyncio.to_thread(db_repo.list_dossiers, 100)
+        draft_unsubmitted = sum(1 for row in existing_rows if not str(row.get("submitted_at") or "").strip())
+        env_guard = {
+            "netra_configured": netra_configured,
+            "contact_ready": bool(config.team_contact.strip()) and config.team_contact.strip() != "ketua@example.com",
+            "draft_unsubmitted_count": draft_unsubmitted,
+        }
+        catalog = [
+            {"code": code, "points": pts, "verif_class": cls, "label": label}
+            for code, (pts, cls, label) in ITEM_CATALOG.items()
+        ]
+        return _envelope({"quota": quota, "item_catalog": catalog, "env_guard": env_guard})
+
+    @app.get("/api/clusters")
+    async def get_clusters() -> dict[str, Any]:
+        clusters = await asyncio.to_thread(investigator.list_clusters)
+        return _envelope({"items": clusters})
+
+    @app.post("/api/clusters/scan")
+    async def scan_clusters(payload: ClusterScanRequest | None = None) -> dict[str, Any]:
+        req = payload or ClusterScanRequest()
+        res = await investigator.scan_cluster_candidates(limit=req.limit)
+        return _envelope(res, message=f"{res['scanned']} domain dipindai untuk klaster")
+
+    @app.post("/api/dossier/investigate")
+    async def investigate_target(payload: InvestigateRequest) -> dict[str, Any]:
+        try:
+            res = await investigator.investigate_domain(payload.seed_domain)
+            return _envelope(res, message=f"Investigasi {res['seed_domain']} selesai")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/dossier/build")
+    async def build_dossier(payload: DossierBuildRequest) -> dict[str, Any]:
+        existing = (
+            await asyncio.to_thread(db_repo.get_dossier, payload.submission_id.strip())
+            if payload.submission_id.strip()
+            else None
+        )
+        if existing is not None:
+            sub_id = existing["submission_id"]
+            revision = int(existing["revision"]) + 1
+            if existing.get("submitted_at") and revision > 6:
+                raise HTTPException(status_code=400, detail="Batas maksimal 5 revisi bukti per submission telah tercapai")
+            inv = payload.investigation or existing["investigation"]
+            prev_ev = existing["evidence_state"]
+        else:
+            sub_id = await asyncio.to_thread(db_repo.next_submission_id)
+            revision = 1
+            inv = payload.investigation or {"seed_domain": payload.seed_domain, "found_at": ""}
+            prev_ev = {}
+
+        if not inv.get("seed_domain"):
+            inv = {**inv, "seed_domain": payload.seed_domain}
+        if not inv.get("found_at"):
+            from judol_hunter.services.investigator import wib_now_iso
+            inv = {**inv, "found_at": wib_now_iso()}
+
+        tickets = [t.model_dump() for t in payload.abuse_tickets] if payload.abuse_tickets is not None else None
+        eff_tickets = tickets if tickets is not None else list(prev_ev.get("abuse_tickets") or [])
+        eff_slots = set((prev_ev.get("screenshot_files") or {}).keys()) | {
+            k for k, v in (payload.screenshots_b64 or {}).items() if str(v or "").strip()
+        }
+        prev_codes = (
+            [str(c.get("item_code") or "") for c in (existing["claims_payload"].get("claims") or []) if isinstance(c, dict)]
+            if existing is not None
+            else []
+        )
+        clean_seed_for_check = normalize_seed_domain(inv.get("seed_domain") or payload.seed_domain) or payload.seed_domain
+        cluster_key_for_check = str((inv.get("cluster") or {}).get("cluster_key") or "")
+        conflict = (
+            None
+            if existing is not None
+            else await asyncio.to_thread(db_repo.find_conflicting_dossier, clean_seed_for_check, cluster_key_for_check)
+        )
+        quota_now = await asyncio.to_thread(db_repo.get_competition_quota_status)
+        guard = evaluate_dossier_guard(
+            seed_domain=clean_seed_for_check,
+            selected_codes=payload.selected_codes,
+            found_at=str(inv.get("found_at") or ""),
+            abuse_tickets=eff_tickets,
+            screenshot_slots=eff_slots,
+            investigation=inv,
+            previous_codes=prev_codes,
+            is_revision=existing is not None,
+            next_revision=revision,
+            already_submitted=bool(existing and existing.get("submitted_at")),
+            conflicting_dossier=conflict,
+            netra_configured=netra_configured,
+            cooldown_remaining_s=int(quota_now.get("cooldown_remaining_s") or 0),
+        )
+        if not guard.ok:
+            raise HTTPException(status_code=400, detail=guard.blockers[0].message)
+
+        try:
+            built = await asyncio.to_thread(
+                dossier_builder.build_package,
+                submission_id=sub_id,
+                investigation=inv,
+                selected_codes=payload.selected_codes,
+                category_claim=payload.category_claim,
+                cluster_claim=payload.cluster_claim,
+                abuse_tickets=tickets,
+                screenshots_b64=payload.screenshots_b64,
+                existing_evidence=prev_ev,
+                summary_override=payload.summary_override,
+                non_claimed_notes=payload.non_claimed_notes,
+                revision=revision,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        cluster_key = str((inv.get("cluster") or {}).get("cluster_key") or built["seed_domain"])
+        await asyncio.to_thread(
+            db_repo.save_dossier,
+            submission_id=sub_id,
+            seed_domain=built["seed_domain"],
+            cluster_key=cluster_key,
+            category_claim=built["claims_payload"]["category_claim"],
+            found_at=built["claims_payload"]["found_at"],
+            raw_points=built["raw_points"],
+            capped_points=built["capped_points"],
+            revision=revision,
+            investigation=inv,
+            claims_payload=built["claims_payload"],
+            evidence_state=built["evidence_state"],
+            claims_path=built["claims_path"],
+            pdf_path=built["pdf_path"],
+        )
+        return _envelope(
+            {
+                "submission_id": sub_id,
+                "seed_domain": built["seed_domain"],
+                "revision": revision,
+                "raw_points": built["raw_points"],
+                "capped_points": built["capped_points"],
+                "claims_payload": built["claims_payload"],
+                "pdf_size_bytes": built["pdf_size_bytes"],
+                "claims_url": f"/api/dossier/{sub_id}/claims.json",
+                "pdf_url": f"/api/dossier/{sub_id}/dossier.pdf",
+                "guard": guard.to_dict(),
+            },
+            message=f"Dossier {sub_id} (v{revision}) siap diunduh",
+        )
+
+    @app.get("/api/dossiers")
+    async def list_dossiers(limit: int = 40) -> dict[str, Any]:
+        rows = await asyncio.to_thread(db_repo.list_dossiers, limit)
+        compact = [
+            {
+                "submission_id": r["submission_id"],
+                "seed_domain": r["seed_domain"],
+                "cluster_key": r["cluster_key"],
+                "category_claim": r["category_claim"],
+                "found_at": r["found_at"],
+                "raw_points": r["raw_points"],
+                "capped_points": r["capped_points"],
+                "revision": r["revision"],
+                "submitted_at": r["submitted_at"],
+                "updated_at": r["updated_at"],
+                "claims_codes": [
+                    str(c.get("item_code") or "")
+                    for c in (r["claims_payload"].get("claims") or [])
+                    if isinstance(c, dict)
+                ],
+                "screenshot_slots": sorted((r["evidence_state"].get("screenshot_files") or {}).keys()),
+                "abuse_tickets": list(r["evidence_state"].get("abuse_tickets") or []),
+                "claims_url": f"/api/dossier/{r['submission_id']}/claims.json",
+                "pdf_url": f"/api/dossier/{r['submission_id']}/dossier.pdf",
+            }
+            for r in rows
+        ]
+        return _envelope({"items": compact})
+
+    @app.get("/api/dossier/{submission_id}/claims.json")
+    async def download_claims_json(submission_id: str) -> FileResponse:
+        row = await asyncio.to_thread(db_repo.get_dossier, submission_id)
+        if row is None or not Path(row["claims_path"]).is_file():
+            raise HTTPException(status_code=404, detail="claims.json tidak ditemukan")
+        return FileResponse(
+            path=row["claims_path"],
+            media_type="application/json; charset=utf-8",
+            filename=f"{row['seed_domain']}-claims.json",
+        )
+
+    @app.get("/api/dossier/{submission_id}/dossier.pdf")
+    async def download_dossier_pdf(submission_id: str) -> FileResponse:
+        row = await asyncio.to_thread(db_repo.get_dossier, submission_id)
+        if row is None or not Path(row["pdf_path"]).is_file():
+            raise HTTPException(status_code=404, detail="dossier.pdf tidak ditemukan")
+        return FileResponse(
+            path=row["pdf_path"],
+            media_type="application/pdf",
+            filename=f"{row['seed_domain']}-dossier.pdf",
+        )
+
+    @app.post("/api/dossier/{submission_id}/mark-submitted")
+    async def mark_submitted(submission_id: str) -> dict[str, Any]:
+        ok, ts = await asyncio.to_thread(db_repo.mark_dossier_submitted, submission_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Submission tidak ditemukan")
+        quota = await asyncio.to_thread(db_repo.get_competition_quota_status)
+        return _envelope({"submitted_at": ts, "quota": quota}, message="Ditandai terkirim; jeda 5 menit dimulai")
+
     app.state.repo = db_repo
     app.state.sink = file_sink
     app.state.coordinator = coordinator
+    app.state.investigator = investigator
+    app.state.dossier_builder = dossier_builder
     return app

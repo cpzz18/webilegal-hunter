@@ -16,6 +16,7 @@ from judol_hunter.config import AIProviderConfig
 from judol_hunter.services.ai_client import (
     _TRANSIENT_HTTP_CODES,
     SYSTEM_PROMPT,
+    _THINK_BLOCK_RE,
     ProviderState,
     _classify_http_error,
     _extract_error_detail,
@@ -48,6 +49,9 @@ class MultiProviderAIJudge:
         self._omitted_retries: dict[int, int] = {}
         self._http_client: httpx.AsyncClient | None = None
         self._http_loop: asyncio.AbstractEventLoop | None = None
+        self._rate_locks: dict[str, asyncio.Lock] = {}
+        self._rate_windows: dict[str, deque[float]] = {}
+        self._rate_last_at: dict[str, float] = {}
 
     def _get_http_client(self) -> httpx.AsyncClient:
         loop = asyncio.get_running_loop()
@@ -472,6 +476,30 @@ class MultiProviderAIJudge:
     async def _call_provider(self, cfg: AIProviderConfig, user_msg: str) -> str:
         return await self._send_completion(cfg, system_prompt=SYSTEM_PROMPT, user_msg=user_msg, max_tokens=None)
 
+    async def _acquire_rate_slot(self, cfg: AIProviderConfig) -> None:
+        """Enforce safe sliding-window pacing (<= 24 RPM / 2.2s spacing) for 30 RPM Netra keys."""
+        is_netra = cfg.provider_group == "netra" or "netra.sh" in cfg.base_url.lower()
+        if not is_netra:
+            return
+        bucket_key = f"{cfg.base_url.rstrip('/')}|{cfg.api_key}"
+        lock = self._rate_locks.setdefault(bucket_key, asyncio.Lock())
+        window = self._rate_windows.setdefault(bucket_key, deque(maxlen=30))
+        async with lock:
+            while True:
+                now = time.monotonic()
+                while window and now - window[0] >= 60.0:
+                    window.popleft()
+                last_at = self._rate_last_at.get(bucket_key, 0.0)
+                wait_spacing = max(0.0, (last_at + 2.2) - now)
+                wait_window = max(0.0, (window[0] + 60.5) - now) if len(window) >= 24 else 0.0
+                wait_s = max(wait_spacing, wait_window)
+                if wait_s <= 0.01:
+                    stamp = time.monotonic()
+                    window.append(stamp)
+                    self._rate_last_at[bucket_key] = stamp
+                    return
+                await asyncio.sleep(min(wait_s, 15.0))
+
     async def _send_completion(
         self,
         cfg: AIProviderConfig,
@@ -479,6 +507,7 @@ class MultiProviderAIJudge:
         user_msg: str,
         max_tokens: int | None,
     ) -> str:
+        await self._acquire_rate_slot(cfg)
         url = f"{cfg.base_url.rstrip('/')}/chat/completions"
         headers = {
             "Authorization": f"Bearer {cfg.api_key}",
@@ -643,3 +672,70 @@ class MultiProviderAIJudge:
             repo.bump_needs_ai_timestamp(omitted_to_bump)
         repo.purge_evidence(purge_ids)
         return len(purge_ids)
+
+    async def summarize_investigation_with_ai(
+        self,
+        investigation: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Use configured AI (prioritizing Netra DeepSeek Uncensored) to extract payments & summary."""
+        if not self._states:
+            return {"ai_used": [], "category_suggestion": "judol", "summary_id": "", "payment_notes": []}
+
+        sys_prompt = (
+            "Anda analis keamanan OSINT untuk Hackathon 303 Anti Web Ilegal Indonesia. "
+            "Tugas Anda HANYA membantu merangkum bukti mentah yang sudah diambil, menyarankan category_claim "
+            "(\"judol\" | \"penipuan\" | \"ilegal_lain\" | \"tidak_yakin\"), menormalisasi daftar instrumen pembayaran "
+            "yang benar-benar tertulis pada cuplikan halaman /deposit, dan membuat 1 paragraf ringkasan faktual bahasa Indonesia "
+            "(tanpa mengarang bukti atau klaim skor). Balas HANYA JSON valid: "
+            '{"category_claim": ..., "summary_id": ..., "payment_items": [{"metode": ..., "detail": ..., "atas_nama": ..., "catatan": ...}]}.'
+        )
+        compact_payload = {
+            "seed_domain": investigation.get("seed_domain", ""),
+            "title": str(investigation.get("page_title") or "")[:200],
+            "keyword_hits": investigation.get("keyword_evidence", {}),
+            "cluster_domains": investigation.get("cluster_claim", [])[:15],
+            "raw_payment_candidates": investigation.get("payment_candidates", [])[:20],
+            "deposit_excerpt": str(investigation.get("deposit_excerpt") or "")[:1800],
+            "home_excerpt": str(investigation.get("home_excerpt") or "")[:1200],
+            "legal_claims": investigation.get("legal_claims", []),
+        }
+        user_msg = json.dumps(compact_payload, ensure_ascii=False)
+
+        now = time.monotonic()
+        active_states = [s for s in self._states if not s.disabled and s.cooldown_until <= now]
+        if not active_states:
+            recoverable = [s for s in self._states if not s.disabled]
+            active_states = [min(recoverable, key=lambda s: s.cooldown_until)] if recoverable else []
+
+        for st in active_states:
+            try:
+                raw_reply = await self._send_completion(st.config, sys_prompt, user_msg, max_tokens=700)
+                cleaned = _THINK_BLOCK_RE.sub("", raw_reply).strip()
+                if "```" in cleaned:
+                    cleaned = cleaned.split("```", 2)[1].lstrip("json").strip()
+                start_idx = cleaned.find("{")
+                end_idx = cleaned.rfind("}")
+                if start_idx != -1 and end_idx != -1:
+                    cleaned = cleaned[start_idx : end_idx + 1]
+                parsed = json.loads(cleaned)
+                if not isinstance(parsed, dict):
+                    raise ValueError("invalid_json_object")
+                self._record_success(st)
+                host = st.config.base_url.split("://")[-1].split("/", 1)[0]
+                ai_label = f"{st.config.model} via {host}"
+                cat = str(parsed.get("category_claim") or "").strip().lower()
+                if cat not in ("judol", "penipuan", "ilegal_lain", "tidak_yakin"):
+                    cat = "judol"
+                return {
+                    "ai_used": [ai_label],
+                    "category_suggestion": cat,
+                    "summary_id": str(parsed.get("summary_id") or "").strip()[:1200],
+                    "payment_notes": parsed.get("payment_items") if isinstance(parsed.get("payment_items"), list) else [],
+                }
+            except httpx.HTTPStatusError as exc:
+                err_code, hint, disable, base_cd = _classify_http_error(exc, st)
+                self._record_failure(st, err_code, hint, disable, base_cd)
+            except Exception as exc:
+                self._record_failure(st, type(exc).__name__, f"AI dossier ringkas gagal: {str(exc)[:80]}", False, 20.0)
+
+        return {"ai_used": [], "category_suggestion": "judol", "summary_id": "", "payment_notes": []}

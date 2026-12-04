@@ -16,6 +16,7 @@ from judol_hunter.domain.canonical import extract_urls_from_text, normalize_url
 from judol_hunter.services.ai_judge import MultiProviderAIJudge
 from judol_hunter.services.collectors import ingest_text_blob, run_certstream_listener
 from judol_hunter.services.coordinator import WorkerCoordinator
+from judol_hunter.services.merger import merge_scraping_sources
 from judol_hunter.services.verifier import WebVerifier
 from judol_hunter.storage.csv_sink import ReadyFileSink
 from judol_hunter.storage.repository import Repository
@@ -156,6 +157,14 @@ def main(argv: list[str] | None = None) -> int:
     p_prune.add_argument("--max-per-domain", type=int, default=1, help="Sisakan maksimal N kandidat snowball per root domain (default: 1)")
     p_prune.add_argument("--all-snowball", action="store_true", help="Hapus seluruh antrean discovered dari sumber snowball")
 
+    p_merge = sub.add_parser("merge", help="Gabungkan URL hasil scraping (.xlsx, .csv, .txt, .json, .db, folder) tanpa duplikat")
+    p_merge.add_argument("paths", nargs="+", type=Path, help="Satu atau lebih file/folder hasil scraping")
+    p_merge.add_argument("--source", default="team_merge", help="Label sumber di dashboard (default: team_merge)")
+    p_merge.add_argument("--dry-run", action="store_true", help="Cek jumlah URL baru vs duplikat tanpa mengubah DB")
+    p_merge.add_argument("--dedup-root", action="store_true", help="Lewati URL jika root_domain sudah ada di hunter.db")
+    p_merge.add_argument("--export-new", type=Path, default=None, help="Simpan URL baru yang lolos dedup ke file .txt atau .csv")
+    p_merge.add_argument("--no-fingerprints", action="store_true", help="Jangan gabungkan tabel domain_fingerprints saat input berupa .db")
+
     args = parser.parse_args(argv)
     cfg = load_config()
 
@@ -240,6 +249,41 @@ def main(argv: list[str] | None = None) -> int:
                 f"would_remove={res['would_remove']}, removed={res['removed']}, "
                 f"remaining_discovered={res['remaining_discovered']}"
             )
+            return 0
+        finally:
+            repo.close()
+
+    if args.command == "merge":
+        repo = Repository(cfg.db_path)
+        try:
+            try:
+                res = merge_scraping_sources(
+                    repo,
+                    args.paths,
+                    source=args.source,
+                    dry_run=args.dry_run,
+                    dedup_root=args.dedup_root,
+                    include_fingerprints=not args.no_fingerprints,
+                    export_new_path=args.export_new,
+                )
+            except (FileNotFoundError, ValueError) as exc:
+                print(f"Gagal merge: {exc}", file=sys.stderr)
+                return 1
+            mode_label = "DRY-RUN (DB tidak diubah)" if res["dry_run"] else "TERSIMPAN"
+            print(f"=== Ringkasan Merge Data Scraping [{mode_label}] ===")
+            print(f"File diproses          : {res['files_processed']}")
+            print(f"Total URL terbaca      : {res['total_extracted']}")
+            print(f"Duplikat di input      : {res['duplicate_in_input']}")
+            print(f"Sudah ada di hunter.db : {res['duplicate_in_db']} (dilewati)")
+            print(f"Invalid / dilindungi   : {res['invalid_or_protected']}")
+            if res["dry_run"]:
+                print(f"Siap masuk ke DB       : {res['unique_new_count']}")
+            else:
+                print(f"Baru masuk ke DB       : {res['inserted']} (status: discovered)")
+            if res["fingerprints_found"] > 0:
+                print(f"Fingerprint .db        : {res['fingerprints_merged']}/{res['fingerprints_found']} digabung")
+            if res["exported_new_path"]:
+                print(f"Export URL baru        : {res['exported_new_path']}")
             return 0
         finally:
             repo.close()

@@ -1,0 +1,199 @@
+"""Tests for read-only DomainInvestigator guards and text-layer DossierBuilder page accuracy."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+from pathlib import Path
+
+from PIL import Image
+from pypdf import PdfReader
+
+from judol_hunter.config import Config
+from judol_hunter.services.ai_judge import MultiProviderAIJudge
+from judol_hunter.services.dossier_builder import MAX_PDF_BYTES, DossierBuilder
+from judol_hunter.services.investigator import DomainInvestigator
+from judol_hunter.storage.repository import Repository
+
+
+def _sample_png_b64() -> str:
+    img = Image.new("RGB", (320, 180), (24, 34, 52))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def test_investigator_deep_probe_rejects_soft_404_and_confirms_real_exposure(tmp_path: Path, monkeypatch) -> None:
+    repo = Repository(tmp_path / "inv.db")
+    ai = MultiProviderAIJudge(())
+    inv = DomainInvestigator(repo=repo, ai_judge=ai)
+
+    async def fake_fetch(url: str, doh_url: str = "", max_bytes: int = 262_144):
+        if url.endswith("/.env"):
+            return {
+                "ok": True,
+                "status": 200,
+                "final_url": url,
+                "headers": {},
+                "bytes": b"APP_ENV=production\nDB_HOST=10.0.0.5\n",
+                "text": "APP_ENV=production\nDB_HOST=10.0.0.5\n",
+                "error": "",
+            }
+        if url.endswith("/.git/config"):
+            # Soft-404 HTML must be rejected cleanly!
+            html_soft = b"<!doctype html><html><body>Not Found</body></html>"
+            return {
+                "ok": True,
+                "status": 200,
+                "final_url": url,
+                "headers": {},
+                "bytes": html_soft,
+                "text": html_soft.decode(),
+                "error": "",
+            }
+        return {"ok": True, "status": 404, "final_url": url, "headers": {}, "bytes": b"", "text": "", "error": ""}
+
+    monkeypatch.setattr(inv, "_fetch_page", fake_fetch)
+    try:
+        res = asyncio.run(inv._probe_deep_readonly("https://slot123.xyz", "<html></html>"))
+        assert res["confirmed_codes"] == ["DEEP_ENV"]
+        git_entry = next(c for c in res["checks"] if c["kind"] == "DEEP_GIT")
+        assert git_entry["confirmed"] is False
+    finally:
+        asyncio.run(inv.aclose())
+        asyncio.run(ai.aclose())
+        repo.close()
+
+
+def test_dossier_builder_produces_text_layer_pdf_with_exact_evidence_pages(tmp_path: Path) -> None:
+    cfg = Config(
+        db_path=tmp_path / "d.db",
+        ready_csv_path=tmp_path / "ready.csv",
+        ready_txt_path=tmp_path / "ready.txt",
+        dossier_dir=tmp_path / "dossiers",
+        team_name="Garuda Null",
+        team_contact="ketua@example.com",
+    )
+    builder = DossierBuilder(cfg)
+    investigation = {
+        "seed_domain": "contoh-slot123.xyz",
+        "target_url": "https://contoh-slot123.xyz/",
+        "found_at": "2026-12-06T10:15:00+07:00",
+        "http_status": 200,
+        "http_headers": {"server": "cloudflare", "content-type": "text/html"},
+        "page_title": "CONTOH88 - Situs Slot Gacor & Togel 4D",
+        "home_excerpt": "Minimal deposit Rp 10.000 via BCA, DANA, QRIS.",
+        "deposit_url": "https://contoh-slot123.xyz/deposit",
+        "deposit_excerpt": "BCA 7390118842 PT Sinar Kemenangan",
+        "a_records": ["104.21.44.18"],
+        "ns_records": ["dana.ns.cloudflare.com", "west.ns.cloudflare.com"],
+        "ns_pair": "dana.ns.cloudflare.com, west.ns.cloudflare.com",
+        "origin_ip": "103.28.14.77",
+        "cdn_provider": "Cloudflare",
+        "asn": "AS13335",
+        "asnname": "Cloudflare",
+        "rdap": {"registrar": "Namecheap, Inc.", "abuse_email": "abuse@namecheap.com", "created_at": "2024-08-11", "updated_at": "2026-07-02"},
+        "urlscan_permalink": "https://urlscan.io/result/8f3c21a4/",
+        "frameworks": ["Laravel"],
+        "favicon_mmh3": -1288473911,
+        "trackers": {
+            "ga": ["G-7XK9QW2LMP"],
+            "gtm": ["GTM-5TQ8ZRD"],
+            "adsense": ["ca-pub-4192837561029384"],
+            "meta_pixel": [],
+            "ad_networks": ["Google AdSense"],
+            "affiliate_params": ["clickid"],
+            "has_sponsored_links": True,
+            "all_tracker_ids": ["G-7XK9QW2LMP", "ca-pub-4192837561029384"],
+        },
+        "san_domains": ["contoh-slot123.xyz", "slot123-login.com", "hoki123-slot.com"],
+        "mirror_links": ["https://slot123-login.com", "https://slot123-rtp.net"],
+        "cluster": {
+            "cluster_key": "fav:-1288473911",
+            "total_domains": 12,
+            "signal_classes": ["infra", "konten", "sertifikat"],
+            "has_two_independent_classes": True,
+            "weak_signal_only": False,
+            "members": [{"domain": "slot123-login.com", "classes": ["konten", "sertifikat"], "signals": ["Favicon", "SAN"]}],
+        },
+        "cluster_claim": ["slot123-login.com", "slot123-rtp.net"],
+        "deep_probes": {
+            "checks": [{"target": "/.env", "kind": "DEEP_ENV", "status": 200, "confirmed": True, "excerpt": "APP_ENV=production\nDB_DATABASE=slot123"}],
+            "confirmed_codes": ["DEEP_ENV"],
+        },
+        "legal_claims": [{"klaim": "Klaim lisensi PAGCOR", "detail": "PAGCOR tanpa nomor lisensi"}],
+        "payment_candidates": [{"metode": "Bank", "instrumen": "BCA", "detail": "7390118842"}],
+        "payment_flags": {"has_bank": True, "has_ewallet": True, "has_qris": True, "has_va": True, "min_deposit_mentions": ["10.000"]},
+        "keyword_evidence": {"category_heuristic": "judol", "heuristic_score": 96, "signals": ["judol:slot_gacor"]},
+        "ai_summary": {
+            "ai_used": ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"],
+            "category_suggestion": "judol",
+            "summary_id": "Portal judi daring aktif berbahasa Indonesia dengan klaster lintas 3 sinyal.",
+            "payment_notes": [{"metode": "Bank", "detail": "BCA 7390118842", "atas_nama": "PT Sinar", "catatan": "Utama"}],
+        },
+        "baseline_status": {"dns_active": True, "a_records": "104.21.44.18", "http_status": 200, "safe_browsing": "Belum ditandai", "checked_at": "2026-12-06T10:15:00+07:00"},
+    }
+
+    pkg = builder.build_package(
+        submission_id="SUB-000123",
+        investigation=investigation,
+        selected_codes=[
+            "EVID_BASIC",
+            "LINK_ALT",
+            "KLASTER_SIG2",
+            "KLASTER_3",
+            "PAY_BANK",
+            "ADS_NETWORK",
+            "DEEP_ENV",
+            "ACT_TICKET",
+        ],
+        category_claim="judol",
+        abuse_tickets=[{"jalur": "Abuse registrar", "tujuan": "abuse@namecheap.com", "ref_id": "HS-2291-XYZ", "status": "Terkirim"}],
+        screenshots_b64={"main": _sample_png_b64(), "deposit": _sample_png_b64()},
+        revision=1,
+    )
+
+    claims_path = Path(pkg["claims_path"])
+    pdf_path = Path(pkg["pdf_path"])
+    assert claims_path.is_file()
+    assert pdf_path.is_file()
+    assert pdf_path.stat().st_size <= MAX_PDF_BYTES
+
+    claims_data = json.loads(claims_path.read_text(encoding="utf-8"))
+    assert claims_data["submission_id"] == "SUB-000123"
+    assert claims_data["seed_domain"] == "contoh-slot123.xyz"
+    assert claims_data["ai_used"] == ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"]
+    assert pkg["capped_points"] == 20  # raw 1+2+2+3+4+3+3+3 = 21 -> capped to 20
+
+    # Verify real PDF text layer and exact alignment between claims[].evidence_page and PDF pages!
+    reader = PdfReader(str(pdf_path))
+    assert "HACKATHON 303" in reader.pages[0].extract_text()
+    assert "SUB-000123" in reader.pages[1].extract_text()
+
+    expected_markers = {
+        "EVID_BASIC": "Bukti Situs Aktif",
+        "LINK_ALT": "Tautan Link Alternatif",
+        "KLASTER_SIG2": "Klaster Operator",
+        "PAY_BANK": "Instrumen Pembayaran Publik",
+        "ADS_NETWORK": "Jaringan Iklan, Pelacak",
+        "DEEP_ENV": "Pemeriksaan Aset Terbuka",
+        "ACT_TICKET": "HS-2291-XYZ",
+    }
+    claim_page_lookup = {c["item_code"]: c["evidence_page"] for c in claims_data["claims"]}
+    for code, marker in expected_markers.items():
+        page_idx = claim_page_lookup[code] - 1
+        page_text = reader.pages[page_idx].extract_text()
+        assert marker in page_text, f"Expected {marker!r} on page {claim_page_lookup[code]} for {code}, got:\n{page_text}"
+
+    # Verify Revision v2 preserves prior screenshots stored in evidence/.
+    pkg_v2 = builder.build_package(
+        submission_id="SUB-000123",
+        investigation=investigation,
+        selected_codes=["EVID_BASIC", "KLASTER_SIG2", "PAY_BANK", "ACT_ACK"],
+        category_claim="judol",
+        existing_evidence=pkg["evidence_state"],
+        revision=2,
+    )
+    assert set(pkg_v2["evidence_state"]["screenshot_files"].keys()) == {"main", "deposit"}
