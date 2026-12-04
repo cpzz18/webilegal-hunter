@@ -3,6 +3,8 @@
 from judol_hunter.domain.whitelist import is_non_cdn_ip, is_protected_official
 from judol_hunter.services.collectors import (
     URLSCAN_QUERIES,
+    UrlscanAPIError,
+    UrlscanKeyPool,
     collect_urlscan,
     collect_urlscan_ip_pivots,
     ingest_raw_urls,
@@ -13,6 +15,8 @@ from judol_hunter.services.collectors import (
 
 __all__ = [
     "URLSCAN_QUERIES",
+    "UrlscanAPIError",
+    "UrlscanKeyPool",
     "collect_urlscan",
     "collect_urlscan_ip_pivots",
     "ingest_raw_urls",

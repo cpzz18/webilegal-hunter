@@ -51,6 +51,7 @@ class Config:
     http_timeout: float = 10.0
     scrape_interval_minutes: int = 15
     urlscan_api_key: str = ""
+    urlscan_api_keys: tuple[str, ...] = field(default_factory=tuple)
     ai_batch_size: int = 10
     ai_providers: tuple[AIProviderConfig, ...] = field(default_factory=tuple)
 
@@ -98,6 +99,22 @@ def _parse_sheet_urls() -> tuple[str, ...]:
         return ()
     items = [part.strip() for part in raw.replace("\n", ",").split(",") if part.strip()]
     return tuple(items[:4])
+
+
+def _parse_urlscan_api_keys() -> tuple[str, ...]:
+    """Parse one or more comma/newline-separated urlscan.io API keys preserving order."""
+    raw_combined = ",".join(
+        part
+        for part in (
+            os.environ.get("HUNTER_URLSCAN_API_KEY", "").strip(),
+            os.environ.get("HUNTER_URLSCAN_API_KEYS", "").strip(),
+        )
+        if part
+    )
+    if not raw_combined:
+        return ()
+    items = [part.strip() for part in raw_combined.replace("\n", ",").split(",") if part.strip()]
+    return tuple(dict.fromkeys(items))
 
 
 def _build_ai_providers() -> tuple[AIProviderConfig, ...]:
@@ -202,6 +219,7 @@ def load_config(env_path: Path | None = Path(".env")) -> Config:
     if env_path is not None:
         load_dotenv(env_path)
 
+    urlscan_keys = _parse_urlscan_api_keys()
     return Config(
         db_path=Path(os.environ.get("HUNTER_DB_PATH", "data/hunter.db").strip() or "data/hunter.db"),
         ready_csv_path=Path(os.environ.get("HUNTER_READY_CSV", "data/ready_links.csv").strip() or "data/ready_links.csv"),
@@ -213,7 +231,8 @@ def load_config(env_path: Path | None = Path(".env")) -> Config:
         verifier_concurrency=_parse_int("HUNTER_VERIFIER_CONCURRENCY", 25, 1, 100),
         http_timeout=_parse_float("HUNTER_HTTP_TIMEOUT", 10.0, 2.0, 60.0),
         scrape_interval_minutes=_parse_int("HUNTER_SCRAPE_INTERVAL_MIN", 15, 2, 120),
-        urlscan_api_key=os.environ.get("HUNTER_URLSCAN_API_KEY", "").strip(),
+        urlscan_api_key=urlscan_keys[0] if urlscan_keys else "",
+        urlscan_api_keys=urlscan_keys,
         ai_batch_size=_parse_int("HUNTER_AI_BATCH_SIZE", 10, 1, 20),
         ai_providers=_build_ai_providers(),
     )
