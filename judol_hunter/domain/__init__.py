@@ -1,6 +1,19 @@
 """Pure domain rules: canonicalization, whitelists, negative guards, and deterministic page scoring."""
 
 from judol_hunter.domain.canonical import ERROR_MESSAGES, CanonicalResult, extract_urls_from_text, normalize_url
+from judol_hunter.domain.dossier_guard import GuardIssue, GuardResult, evaluate_dossier_guard
+from judol_hunter.domain.fingerprint import (
+    ALLOWED_CATEGORY_CLAIMS,
+    ITEM_CATALOG,
+    ScoreBreakdown,
+    calculate_cluster_score,
+    extract_legal_claims,
+    extract_payment_signals,
+    extract_trackers_and_ads,
+    favicon_mmh3,
+    mmh3_hash32,
+    normalize_seed_domain,
+)
 from judol_hunter.domain.scoring import (
     ScoreAnalysis,
     detect_non_indonesia_stored_row,
@@ -25,17 +38,28 @@ from judol_hunter.domain.whitelist import (
 )
 
 __all__ = [
+    "ALLOWED_CATEGORY_CLAIMS",
     "BIOLINK_AGGREGATOR_ROOTS",
     "CanonicalResult",
     "ERROR_MESSAGES",
+    "GuardIssue",
+    "GuardResult",
     "INSTITUTIONAL_SUFFIXES",
+    "ITEM_CATALOG",
     "SAFE_OFFICIAL_ROOTS",
     "ScoreAnalysis",
+    "ScoreBreakdown",
+    "calculate_cluster_score",
     "count_news_signals",
     "detect_non_indonesia_stored_row",
+    "evaluate_dossier_guard",
     "extract_client_redirect",
+    "extract_legal_claims",
     "extract_page_content",
+    "extract_payment_signals",
+    "extract_trackers_and_ads",
     "extract_urls_from_text",
+    "favicon_mmh3",
     "first_non_cdn_ip",
     "is_biolink_aggregator",
     "is_dead_or_cf_blocked",
@@ -44,7 +68,9 @@ __all__ = [
     "is_non_cdn_ip",
     "is_parked_page",
     "is_protected_official",
+    "mmh3_hash32",
     "normalize_obfuscated_text",
+    "normalize_seed_domain",
     "normalize_url",
     "score_page",
 ]

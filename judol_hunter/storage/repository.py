@@ -104,6 +104,10 @@ class Repository:
         with self._write_lock:
             self._write_conn.close()
 
+    @property
+    def db_path(self) -> Path:
+        return self._db_path
+
     def invalidate_stats_cache(self) -> None:
         with self._stats_lock:
             self._stats_cache = None
@@ -209,6 +213,41 @@ class Repository:
                 );
                 CREATE INDEX IF NOT EXISTS idx_notifications_created
                     ON notifications(created_at DESC, id DESC);
+
+                CREATE TABLE IF NOT EXISTS domain_fingerprints (
+                    root_domain TEXT PRIMARY KEY,
+                    submit_url TEXT NOT NULL DEFAULT '',
+                    favicon_mmh3 INTEGER NOT NULL DEFAULT 0,
+                    trackers_json TEXT NOT NULL DEFAULT '[]',
+                    san_domains_json TEXT NOT NULL DEFAULT '[]',
+                    ns_pair TEXT NOT NULL DEFAULT '',
+                    origin_ip TEXT NOT NULL DEFAULT '',
+                    scanned_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_fp_favicon
+                    ON domain_fingerprints(favicon_mmh3) WHERE favicon_mmh3 != 0;
+
+                CREATE TABLE IF NOT EXISTS dossiers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    submission_id TEXT UNIQUE NOT NULL,
+                    seed_domain TEXT NOT NULL,
+                    cluster_key TEXT NOT NULL DEFAULT '',
+                    category_claim TEXT NOT NULL DEFAULT 'judol',
+                    found_at TEXT NOT NULL,
+                    raw_points INTEGER NOT NULL DEFAULT 0,
+                    capped_points INTEGER NOT NULL DEFAULT 0,
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    investigation_json TEXT NOT NULL DEFAULT '{}',
+                    claims_json TEXT NOT NULL DEFAULT '{}',
+                    evidence_state_json TEXT NOT NULL DEFAULT '{}',
+                    claims_path TEXT NOT NULL DEFAULT '',
+                    pdf_path TEXT NOT NULL DEFAULT '',
+                    submitted_at TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_dossiers_updated
+                    ON dossiers(updated_at DESC, id DESC);
                 """
             )
             cols = {r["name"] for r in self._write_conn.execute("PRAGMA table_info(candidates)")}
@@ -897,3 +936,382 @@ class Repository:
         with self._write_tx() as conn:
             cur = conn.execute("UPDATE notifications SET is_read = 1 WHERE is_read = 0")
             return int(cur.rowcount or 0)
+
+    def list_queued_root_domains(self, limit: int = 80) -> list[dict[str, str]]:
+        """List distinct queued/submitted root domains ordered by latest priority for Cluster Finder."""
+        capped = max(1, min(500, int(limit)))
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT root_domain,
+                       MAX(submit_url) AS submit_url,
+                       MAX(origin_ip) AS origin_ip,
+                       MAX(priority_score) AS top_prio
+                FROM candidates
+                WHERE status IN ('queued', 'submitted')
+                  AND category IN ('judol', 'phishing', 'pinjol', 'compromised')
+                  AND root_domain != ''
+                GROUP BY root_domain
+                ORDER BY top_prio DESC, MAX(id) DESC
+                LIMIT ?
+                """,
+                (capped,),
+            ).fetchall()
+            return [
+                {
+                    "root_domain": str(r["root_domain"]),
+                    "submit_url": str(r["submit_url"]),
+                    "origin_ip": str(r["origin_ip"] or ""),
+                }
+                for r in rows
+            ]
+
+    def upsert_domain_fingerprint(
+        self,
+        *,
+        root_domain: str,
+        submit_url: str,
+        favicon_mmh3: int,
+        trackers: list[str],
+        san_domains: list[str],
+        ns_pair: str,
+        origin_ip: str,
+    ) -> None:
+        """Persist or update passive fingerprint signals for cross-domain cluster discovery."""
+        now = utc_now_iso()
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO domain_fingerprints (
+                    root_domain, submit_url, favicon_mmh3, trackers_json,
+                    san_domains_json, ns_pair, origin_ip, scanned_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(root_domain) DO UPDATE SET
+                    submit_url = excluded.submit_url,
+                    favicon_mmh3 = excluded.favicon_mmh3,
+                    trackers_json = excluded.trackers_json,
+                    san_domains_json = excluded.san_domains_json,
+                    ns_pair = excluded.ns_pair,
+                    origin_ip = CASE WHEN excluded.origin_ip != '' THEN excluded.origin_ip ELSE domain_fingerprints.origin_ip END,
+                    scanned_at = excluded.scanned_at
+                """,
+                (
+                    root_domain.lower(),
+                    submit_url[:400],
+                    int(favicon_mmh3),
+                    json.dumps(trackers[:20]),
+                    json.dumps(san_domains[:40]),
+                    ns_pair[:200],
+                    origin_ip[:45],
+                    now,
+                ),
+            )
+
+    def list_domain_fingerprints(self, limit: int = 500) -> list[dict[str, Any]]:
+        """List fingerprinted domains for Cluster Finder correlation."""
+        capped = max(1, min(2000, int(limit)))
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT root_domain, submit_url, favicon_mmh3, trackers_json,
+                       san_domains_json, ns_pair, origin_ip, scanned_at
+                FROM domain_fingerprints
+                ORDER BY scanned_at DESC
+                LIMIT ?
+                """,
+                (capped,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                try:
+                    trackers = json.loads(r["trackers_json"] or "[]")
+                except ValueError:
+                    trackers = []
+                try:
+                    sans = json.loads(r["san_domains_json"] or "[]")
+                except ValueError:
+                    sans = []
+                out.append(
+                    {
+                        "root_domain": str(r["root_domain"]),
+                        "submit_url": str(r["submit_url"]),
+                        "favicon_mmh3": int(r["favicon_mmh3"] or 0),
+                        "trackers": [str(x) for x in trackers],
+                        "san_domains": [str(x) for x in sans],
+                        "ns_pair": str(r["ns_pair"] or ""),
+                        "origin_ip": str(r["origin_ip"] or ""),
+                        "scanned_at": str(r["scanned_at"]),
+                    }
+                )
+            return out
+
+    def next_submission_id(self) -> str:
+        """Allocate next sequential SUB-XXXX submission identifier."""
+        with self._read_conn() as conn:
+            row = conn.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM dossiers").fetchone()
+            nxt = int(row["max_id"] or 0) + 1 if row else 1
+            return f"SUB-{nxt:06d}"
+
+    def save_dossier(
+        self,
+        *,
+        submission_id: str,
+        seed_domain: str,
+        cluster_key: str,
+        category_claim: str,
+        found_at: str,
+        raw_points: int,
+        capped_points: int,
+        revision: int,
+        investigation: dict[str, Any],
+        claims_payload: dict[str, Any],
+        evidence_state: dict[str, Any],
+        claims_path: str,
+        pdf_path: str,
+    ) -> None:
+        """Insert or update a Hackathon 303 dossier draft/revision without resetting submitted_at."""
+        now = utc_now_iso()
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO dossiers (
+                    submission_id, seed_domain, cluster_key, category_claim, found_at,
+                    raw_points, capped_points, revision, investigation_json,
+                    claims_json, evidence_state_json, claims_path, pdf_path,
+                    submitted_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+                ON CONFLICT(submission_id) DO UPDATE SET
+                    seed_domain = excluded.seed_domain,
+                    cluster_key = excluded.cluster_key,
+                    category_claim = excluded.category_claim,
+                    found_at = excluded.found_at,
+                    raw_points = excluded.raw_points,
+                    capped_points = excluded.capped_points,
+                    revision = excluded.revision,
+                    investigation_json = excluded.investigation_json,
+                    claims_json = excluded.claims_json,
+                    evidence_state_json = excluded.evidence_state_json,
+                    claims_path = excluded.claims_path,
+                    pdf_path = excluded.pdf_path,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    submission_id,
+                    seed_domain.lower(),
+                    cluster_key[:120],
+                    category_claim,
+                    found_at,
+                    int(raw_points),
+                    int(capped_points),
+                    int(revision),
+                    json.dumps(investigation, ensure_ascii=False),
+                    json.dumps(claims_payload, ensure_ascii=False),
+                    json.dumps(evidence_state, ensure_ascii=False),
+                    claims_path,
+                    pdf_path,
+                    now,
+                    now,
+                ),
+            )
+
+    def get_dossier(self, submission_id: str) -> dict[str, Any] | None:
+        with self._read_conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM dossiers WHERE submission_id = ?",
+                (submission_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return self._row_to_dossier(row)
+
+    def list_dossiers(self, limit: int = 50) -> list[dict[str, Any]]:
+        capped = max(1, min(100, int(limit)))
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM dossiers ORDER BY updated_at DESC, id DESC LIMIT ?",
+                (capped,),
+            ).fetchall()
+            return [self._row_to_dossier(r) for r in rows]
+
+    def _row_to_dossier(self, r: sqlite3.Row) -> dict[str, Any]:
+        def _loads(raw: str) -> dict[str, Any]:
+            try:
+                val = json.loads(raw or "{}")
+                return val if isinstance(val, dict) else {}
+            except ValueError:
+                return {}
+
+        return {
+            "id": int(r["id"]),
+            "submission_id": str(r["submission_id"]),
+            "seed_domain": str(r["seed_domain"]),
+            "cluster_key": str(r["cluster_key"]),
+            "category_claim": str(r["category_claim"]),
+            "found_at": str(r["found_at"]),
+            "raw_points": int(r["raw_points"]),
+            "capped_points": int(r["capped_points"]),
+            "revision": int(r["revision"]),
+            "investigation": _loads(str(r["investigation_json"])),
+            "claims_payload": _loads(str(r["claims_json"])),
+            "evidence_state": _loads(str(r["evidence_state_json"])),
+            "claims_path": str(r["claims_path"]),
+            "pdf_path": str(r["pdf_path"]),
+            "submitted_at": str(r["submitted_at"]),
+            "created_at": str(r["created_at"]),
+            "updated_at": str(r["updated_at"]),
+        }
+
+    def mark_dossier_submitted(self, submission_id: str) -> tuple[bool, str]:
+        now = utc_now_iso()
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT submitted_at FROM dossiers WHERE submission_id = ?",
+                (submission_id,),
+            ).fetchone()
+            if row is None:
+                return False, ""
+            existing = str(row["submitted_at"] or "")
+            ts = existing or now
+            conn.execute(
+                "UPDATE dossiers SET submitted_at = ?, updated_at = ? WHERE submission_id = ?",
+                (ts, now, submission_id),
+            )
+            return True, ts
+
+    def get_competition_quota_status(self) -> dict[str, Any]:
+        """Return Hackathon 303 submission quota (4 full clusters, 60 full submissions, 5-min cooldown)."""
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT cluster_key, seed_domain, submitted_at, revision, capped_points
+                FROM dossiers
+                WHERE submitted_at != ''
+                ORDER BY submitted_at DESC
+                """
+            ).fetchall()
+        submitted_count = len(rows)
+        clusters = {
+            str(r["cluster_key"] or r["seed_domain"]).strip()
+            for r in rows
+            if str(r["cluster_key"] or r["seed_domain"]).strip()
+        }
+        cooldown_remaining_s = 0
+        last_submitted_at = ""
+        if rows:
+            last_submitted_at = str(rows[0]["submitted_at"])
+            try:
+                dt = datetime.fromisoformat(last_submitted_at.replace("Z", "+00:00"))
+                elapsed = (datetime.now(timezone.utc) - dt).total_seconds()
+                cooldown_remaining_s = max(0, int(round(300.0 - elapsed)))
+            except ValueError:
+                cooldown_remaining_s = 0
+        return {
+            "submitted_count": submitted_count,
+            "max_full_submissions": 60,
+            "full_clusters_used": len(clusters),
+            "max_full_clusters": 4,
+            "cooldown_remaining_s": cooldown_remaining_s,
+            "last_submitted_at": last_submitted_at,
+        }
+
+    def find_conflicting_dossier(
+        self,
+        seed_domain: str,
+        cluster_key: str = "",
+        exclude_submission_id: str = "",
+    ) -> dict[str, Any] | None:
+        """Find existing dossier sharing seed_domain or cluster_key to prevent 0.1x duplicate reports."""
+        clean_seed = seed_domain.strip().lower()
+        clean_cluster = cluster_key.strip()
+        excl = exclude_submission_id.strip()
+        if not clean_seed and not clean_cluster:
+            return None
+        with self._read_conn() as conn:
+            if clean_cluster and clean_cluster != clean_seed:
+                row = conn.execute(
+                    """
+                    SELECT submission_id, seed_domain, cluster_key, revision, submitted_at
+                    FROM dossiers
+                    WHERE submission_id != ? AND (LOWER(seed_domain) = ? OR cluster_key = ?)
+                    ORDER BY id ASC LIMIT 1
+                    """,
+                    (excl, clean_seed, clean_cluster),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT submission_id, seed_domain, cluster_key, revision, submitted_at
+                    FROM dossiers
+                    WHERE submission_id != ? AND LOWER(seed_domain) = ?
+                    ORDER BY id ASC LIMIT 1
+                    """,
+                    (excl, clean_seed),
+                ).fetchone()
+        return dict(row) if row else None
+
+    def fetch_existing_canonical_keys(self, keys: list[str]) -> set[str]:
+        """Return subset of canonical keys already present in candidates (chunked index lookup)."""
+        clean = list(dict.fromkeys(k.strip().lower() for k in keys if k and k.strip()))
+        if not clean:
+            return set()
+        found: set[str] = set()
+        with self._read_conn() as conn:
+            for offset in range(0, len(clean), 500):
+                chunk = clean[offset : offset + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT canonical_key FROM candidates WHERE canonical_key IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                found.update(str(r["canonical_key"]) for r in rows)
+        return found
+
+    def fetch_existing_root_domains(self, domains: list[str]) -> set[str]:
+        """Return subset of root_domain values already tracked in candidates."""
+        clean = list(dict.fromkeys(d.strip().lower() for d in domains if d and d.strip()))
+        if not clean:
+            return set()
+        found: set[str] = set()
+        with self._read_conn() as conn:
+            for offset in range(0, len(clean), 500):
+                chunk = clean[offset : offset + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT DISTINCT root_domain FROM candidates WHERE root_domain IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                found.update(str(r["root_domain"]) for r in rows)
+        return found
+
+    def merge_fingerprints_ignore(self, rows: list[dict[str, Any]]) -> int:
+        """Insert missing domain_fingerprints rows from external SQLite DB without overwriting local rows."""
+        if not rows:
+            return 0
+        now = utc_now_iso()
+        inserted = 0
+        with self._write_tx() as conn:
+            for item in rows:
+                root_dom = str(item.get("root_domain") or "").strip().lower()
+                if not root_dom:
+                    continue
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO domain_fingerprints (
+                        root_domain, submit_url, favicon_mmh3, trackers_json,
+                        san_domains_json, ns_pair, origin_ip, scanned_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        root_dom[:255],
+                        str(item.get("submit_url") or "")[:400],
+                        int(item.get("favicon_mmh3") or 0),
+                        str(item.get("trackers_json") or "[]"),
+                        str(item.get("san_domains_json") or "[]"),
+                        str(item.get("ns_pair") or "")[:200],
+                        str(item.get("origin_ip") or "")[:45],
+                        str(item.get("scanned_at") or now),
+                    ),
+                )
+                if cur.rowcount > 0:
+                    inserted += 1
+        return inserted

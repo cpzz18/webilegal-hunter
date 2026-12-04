@@ -8,6 +8,7 @@ from judol_hunter.services.ai_judge import (
 )
 from judol_hunter.services.collectors import (
     URLSCAN_QUERIES,
+    UrlscanKeyPool,
     collect_urlscan,
     collect_urlscan_ip_pivots,
     ingest_raw_urls,
@@ -16,13 +17,18 @@ from judol_hunter.services.collectors import (
     run_certstream_listener,
 )
 from judol_hunter.services.coordinator import WorkerCoordinator
+from judol_hunter.services.dossier_builder import DossierBuilder
+from judol_hunter.services.investigator import DomainInvestigator
 from judol_hunter.services.verifier import WebVerifier, resolve_doh_ips
 
 __all__ = [
+    "DomainInvestigator",
+    "DossierBuilder",
     "MultiProviderAIJudge",
     "ProviderState",
     "SYSTEM_PROMPT",
     "URLSCAN_QUERIES",
+    "UrlscanKeyPool",
     "WebVerifier",
     "WorkerCoordinator",
     "collect_urlscan",

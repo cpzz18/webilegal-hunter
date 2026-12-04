@@ -531,3 +531,124 @@ def test_urlscan_multi_key_failover_notifies_and_switches_cleanly(tmp_path: Path
             assert all(isinstance(n["timestamp"], float) and n["is_read"] is True for n in notifs)
     finally:
         restarted_repo.close()
+
+
+def test_hackathon_303_dossier_endpoints_quota_and_revision_flow(tmp_path: Path, monkeypatch) -> None:
+    import json
+    from pypdf import PdfReader
+
+    cfg = Config(
+        db_path=tmp_path / "h303.db",
+        ready_csv_path=tmp_path / "ready.csv",
+        ready_txt_path=tmp_path / "ready.txt",
+        dossier_dir=tmp_path / "dossiers",
+        team_name="Garuda Null",
+        team_contact="ketua@example.com",
+    )
+    repo = Repository(cfg.db_path)
+    sink = ReadyFileSink(cfg.ready_csv_path, cfg.ready_txt_path)
+    try:
+        app = create_app(cfg, repo=repo, sink=sink)
+
+        async def fake_investigate(domain: str):
+            return {
+                "seed_domain": "demo-slot99.cfd",
+                "target_url": "https://demo-slot99.cfd/",
+                "found_at": "2026-12-06T09:00:00+07:00",
+                "http_status": 200,
+                "http_headers": {"server": "cloudflare"},
+                "page_title": "DEMO99 - Situs Slot Gacor",
+                "a_records": ["104.21.44.18"],
+                "ns_records": ["dana.ns.cloudflare.com"],
+                "origin_ip": "103.28.14.77",
+                "rdap": {"registrar": "Namecheap", "abuse_email": "abuse@namecheap.com"},
+                "cluster": {"cluster_key": "fav:999", "total_domains": 4, "signal_classes": ["konten", "sertifikat"], "has_two_independent_classes": True, "members": []},
+                "cluster_claim": ["mirror-demo99.cfd"],
+                "ai_summary": {"ai_used": ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"], "summary_id": "Portal slot Indonesia aktif.", "payment_notes": []},
+                "suggested_claims": ["EVID_BASIC", "KLASTER_SIG2", "KLASTER_3"],
+                "category_claim": "judol",
+                "baseline_status": {"dns_active": True, "a_records": "104.21.44.18", "http_status": 200, "checked_at": "2026-12-06T09:00:00+07:00"},
+            }
+
+        monkeypatch.setattr(app.state.investigator, "investigate_domain", fake_investigate)
+
+        with TestClient(app) as client:
+            quota = client.get("/api/dossiers/quota").json()["data"]["quota"]
+            assert quota["max_full_clusters"] == 4
+            assert quota["max_full_submissions"] == 60
+
+            inv = client.post("/api/dossier/investigate", json={"seed_domain": "demo-slot99.cfd"}).json()["data"]
+            built = client.post(
+                "/api/dossier/build",
+                json={
+                    "seed_domain": "demo-slot99.cfd",
+                    "category_claim": "judol",
+                    "selected_codes": ["EVID_BASIC", "KLASTER_SIG2", "KLASTER_3", "ACT_TICKET"],
+                    "abuse_tickets": [{"jalur": "Abuse registrar", "tujuan": "abuse@namecheap.com", "ref_id": "TCK-901", "status": "Terkirim"}],
+                    "investigation": inv,
+                },
+            ).json()["data"]
+            sub_id = built["submission_id"]
+            assert built["revision"] == 1
+            assert built["capped_points"] == 9
+
+            claims_dl = client.get(f"/api/dossier/{sub_id}/claims.json")
+            assert claims_dl.status_code == 200
+            claims_obj = json.loads(claims_dl.text)
+            assert claims_obj["claims"][-1]["ref_id"] == "TCK-901"
+
+            pdf_dl = client.get(f"/api/dossier/{sub_id}/dossier.pdf")
+            assert pdf_dl.status_code == 200
+            reader = PdfReader(str(tmp_path / "dossiers" / f"{sub_id}_demo-slot99.cfd" / "dossier.pdf"))
+            assert "demo-slot99.cfd" in reader.pages[0].extract_text()
+
+            mark = client.post(f"/api/dossier/{sub_id}/mark-submitted").json()["data"]
+            assert mark["quota"]["submitted_count"] == 1
+            assert mark["quota"]["full_clusters_used"] == 1
+            assert mark["quota"]["cooldown_remaining_s"] > 0
+
+            # Revision v2 succeeds cleanly on submitted dossier without resetting submitted_at.
+            rev2 = client.post(
+                "/api/dossier/build",
+                json={
+                    "submission_id": sub_id,
+                    "seed_domain": "demo-slot99.cfd",
+                    "category_claim": "judol",
+                    "selected_codes": ["EVID_BASIC", "KLASTER_SIG2", "KLASTER_3", "PAY_BANK", "ACT_ACK"],
+                },
+            ).json()["data"]
+            assert rev2["revision"] == 2
+            assert rev2["capped_points"] == 14
+            assert rev2["guard"]["ok"] is True
+
+            # Pre-Flight Guard blocks missing ref_id for ACT_* and dropped claims on revision.
+            bad_ref = client.post(
+                "/api/dossier/build",
+                json={
+                    "seed_domain": "baru-tanpa-tiket.cfd",
+                    "category_claim": "judol",
+                    "selected_codes": ["EVID_BASIC", "ACT_TICKET"],
+                },
+            )
+            assert bad_ref.status_code == 400
+            assert "ref_id" in bad_ref.json()["detail"]
+
+            dropped_claim = client.post(
+                "/api/dossier/build",
+                json={
+                    "submission_id": sub_id,
+                    "seed_domain": "demo-slot99.cfd",
+                    "category_claim": "judol",
+                    "selected_codes": ["EVID_BASIC", "ACT_ACK"],
+                },
+            )
+            assert dropped_claim.status_code == 400
+            assert "versi sebelumnya" in dropped_claim.json()["detail"]
+
+            quota_resp = client.get("/api/dossiers/quota").json()["data"]
+            assert "env_guard" in quota_resp
+            listed = client.get("/api/dossiers").json()["data"]["items"]
+            assert "claims_codes" in listed[0]
+            assert "screenshot_slots" in listed[0]
+    finally:
+        repo.close()
