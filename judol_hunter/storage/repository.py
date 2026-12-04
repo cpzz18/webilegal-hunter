@@ -195,6 +195,20 @@ class Repository:
                     value TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS notifications (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code TEXT NOT NULL,
+                    level TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'ai',
+                    api_key_masked TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    is_read INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_notifications_created
+                    ON notifications(created_at DESC, id DESC);
                 """
             )
             cols = {r["name"] for r in self._write_conn.execute("PRAGMA table_info(candidates)")}
@@ -809,3 +823,77 @@ class Repository:
     ) -> dict[str, Any]:
         """Delegate one-time cleanup to the dedicated storage cleanup module."""
         return _run_cleanup(self, sink=sink, dry_run=dry_run, force=force)
+
+    def add_notification(
+        self,
+        *,
+        code: str,
+        level: str,
+        title: str,
+        message: str,
+        source: str = "ai",
+        api_key_masked: str = "",
+        created_at: float | None = None,
+    ) -> int:
+        """Persist a notification inbox entry with timestamp and trim history to 100 items."""
+        ts = float(created_at if created_at is not None else time.time())
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO notifications (
+                    code, level, title, message, source, api_key_masked, created_at, is_read
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+                """,
+                (
+                    str(code)[:64],
+                    str(level)[:16],
+                    str(title)[:120],
+                    str(message)[:400],
+                    str(source)[:32],
+                    str(api_key_masked)[:32],
+                    ts,
+                ),
+            )
+            conn.execute(
+                """
+                DELETE FROM notifications
+                WHERE id NOT IN (
+                    SELECT id FROM notifications ORDER BY created_at DESC, id DESC LIMIT 100
+                )
+                """
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_notifications(self, limit: int = 50) -> list[dict[str, Any]]:
+        """List persisted inbox notifications ordered newest first."""
+        capped = max(1, min(100, int(limit)))
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, code, level, title, message, source, api_key_masked, created_at, is_read
+                FROM notifications
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (capped,),
+            ).fetchall()
+            return [
+                {
+                    "id": f"db-{int(r['id'])}",
+                    "code": str(r["code"]),
+                    "level": str(r["level"]),
+                    "title": str(r["title"]),
+                    "message": str(r["message"]),
+                    "source": str(r["source"]),
+                    "api_key_masked": str(r["api_key_masked"]),
+                    "timestamp": float(r["created_at"]),
+                    "is_read": bool(r["is_read"]),
+                }
+                for r in rows
+            ]
+
+    def mark_notifications_read(self) -> int:
+        """Mark all inbox notifications as read persistently."""
+        with self._write_tx() as conn:
+            cur = conn.execute("UPDATE notifications SET is_read = 1 WHERE is_read = 0")
+            return int(cur.rowcount or 0)

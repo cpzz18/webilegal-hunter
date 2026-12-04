@@ -154,3 +154,29 @@ def test_prune_snowball_backlog_preserves_ready_and_submitted_rows(tmp_path: Pat
         assert repo.get_stats()["by_status"].get("queued") == 1
     finally:
         repo.close()
+
+
+def test_notification_inbox_persists_with_timestamps_limit_and_read_state(tmp_path: Path) -> None:
+    repo = Repository(tmp_path / "notif.db")
+    try:
+        for i in range(105):
+            repo.add_notification(
+                code="URLSCAN_RATE_LIMIT" if i % 2 else "AI_RATE_LIMIT",
+                level="warning",
+                title=f"Event #{i}",
+                message=f"Msg {i}",
+                source="urlscan" if i % 2 else "ai",
+                created_at=1_700_000_000.0 + i,
+            )
+
+        listed = repo.list_notifications(limit=100)
+        assert len(listed) == 100
+        assert listed[0]["title"] == "Event #104"
+        assert listed[0]["timestamp"] == 1_700_000_104.0
+        assert listed[0]["is_read"] is False
+
+        marked = repo.mark_notifications_read()
+        assert marked == 100
+        assert all(item["is_read"] is True for item in repo.list_notifications(limit=20))
+    finally:
+        repo.close()
