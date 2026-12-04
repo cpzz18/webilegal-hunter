@@ -4,18 +4,18 @@ Tool Python untuk mengumpulkan, memverifikasi, dan menyaring kandidat situs ileg
 
 ## Fitur Utama
 
-- **Collector Pasif Multi-Sumber:** Mengambil kandidat dari URLScan (query terkunci konteks Indonesia), pivot IP non-CDN, CertStream CT logs, seed manual, dan ekspansi bio-link aggregator (`heylink.me`, `heylink.id`, `linktr.ee`, `desty.page`, `sflink.ink`, dll.).
+- **Collector Pasif Multi-Sumber & Multi-Key Failover:** Mengambil kandidat dari URLScan (query terkunci konteks Indonesia) dengan **rotasi banyak API key `urlscan.io` otomatis** saat key aktif terkena limit/ditolak, pivot IP non-CDN, CertStream CT logs, seed manual, dan ekspansi bio-link aggregator 1-hop (`heylink.me`, `heylink.id`, `linktr.ee`, `desty.page`, `sflink.ink`, dll.) dengan pengaman anti-loop & backpressure antrean.
 - **Filter Ketat Wajib Indonesia (Hybrid 2-Lapis):** Situs yang memiliki sinyal bahasa/pembayaran/domain Indonesia eksplisit lolos cepat secara deterministik (Fast-Track), situs asing langsung ditolak, dan kandidat abu-abu/SPA diteruskan ke AI.
 - **One-Time Startup Cleanup:** Saat server dijalankan (`make dev` / `judol-hunter serve`), database dan file `ready_links.csv`/`ready_links.txt` otomatis diaudit 1 kali di awal untuk membuang link non-Indonesia lama dan mengoreksi kategori historis yang keliru.
 - **Multi-Model AI Failover:** Urutan otomatis `DeepSeek -> Gemini -> 9Router -> xAI Grok -> Groq`. Mendukung daftar model cadangan per provider (dipisah koma) dan menahan kandidat di `needs_ai` bila seluruh model sedang cooldown.
-- **Console Monitoring Real-Time:** Menampilkan funnel pipeline, kesehatan failover AI, yield per sumber, **Temuan terbaru** (`AI` / `Fast-Track`), **Copy 20 link berikutnya** + **Undo 20**, serta popup notifikasi di kanan atas bertimestamp **khusus saat model AI terkena limit (`HTTP 429`)**.
+- **Console Monitoring Real-Time & Inbox Notifikasi Persisten:** Menampilkan funnel pipeline, metrik `Verifier: ON · N cek`, kesehatan failover AI, yield per sumber, **Temuan terbaru** (`AI` / `Fast-Track`), **Copy 20 link berikutnya** + **Undo 20**, serta popup pojok kanan atas & modal **Inbox Notif** yang tersimpan permanen di SQLite (lengkap dengan timestamp & status dibaca) **khusus saat API AI (`HTTP 429`) atau URLScan (`HTTP 429`/`402`/`401`/`403`/gagal total) bermasalah**.
 - **Output Otomatis CSV & TXT + Cek Duplikat Sheets:** Menulis hasil valid ke `data/ready_links.csv` dan `data/ready_links.txt` (jeda 1 baris kosong setiap 20 tautan) serta mendukung sinkronisasi hingga 4 Google Sheets opsional.
 
 ## Arsitektur Singkat
 
-- `judol_hunter/domain/` — Kanonisasi URL, whitelist resmi/berita, deteksi target Indonesia, dan scoring HTML 1-pass.
-- `judol_hunter/storage/` — SQLite WAL (`repository.py`) dengan composite index + cache stats 2 detik, `cleanup.py`, dan sink file atomik (`csv_sink.py`).
-- `judol_hunter/services/` — Collector OSINT, HTTP verifier dengan DoH + session pooling, failover client AI, dan `WorkerCoordinator`.
+- `judol_hunter/domain/` — Kanonisasi URL, whitelist resmi/berita, deteksi target Indonesia, dan scoring HTML 1-pass + filter outlink anti-loop.
+- `judol_hunter/storage/` — SQLite WAL (`repository.py`) dengan covering index (`status`, `source`, `category`), tabel persisten `notifications`, `cleanup.py`, `prune_snowball_backlog()`, dan sink file atomik (`csv_sink.py`).
+- `judol_hunter/services/` — Collector OSINT + `UrlscanKeyPool` failover, HTTP verifier dengan DoH (Cloudflare/Google fallback) + session pooling + timeout per-URL, failover client AI, dan `WorkerCoordinator`.
 - `judol_hunter/api/` & `judol_hunter/web/` — Server FastAPI (`/api/*`, `/static/*`) dan frontend console (`index.html`, `styles.css`, `app.js`).
 
 ## Instalasi & Pengaturan `.env`
@@ -45,15 +45,21 @@ if (!(Test-Path .env)) { Copy-Item .env.example .env }
 
 ### 3. Mengisi API Key di `.env`
 
-Buka file `.env`, lalu isi hanya provider AI yang digunakan (biarkan yang lain kosong):
+Buka file `.env`, lalu isi API key URLScan (opsional, boleh banyak key untuk rotasi failover otomatis) dan provider AI yang digunakan:
 
 ```env
+# Opsional: 1 atau banyak API key urlscan.io (pisah koma untuk failover otomatis saat limit)
+HUNTER_URLSCAN_API_KEY=key_pertama,key_kedua
+
+# Provider AI (isi yang dipakai saja, biarkan yang lain kosong)
 DEEPSEEK_API_KEY=
 GEMINI_API_KEY=
 NINEROUTER_API_KEY=
 GROK_API_KEY=
 GROQ_API_KEY=
 ```
+
+*(Alias `HUNTER_URLSCAN_API_KEYS=` juga didukung dan digabung otomatis dengan `HUNTER_URLSCAN_API_KEY=`.)*
 
 Daftar variabel provider & model default:
 
