@@ -150,6 +150,22 @@ def _classify_http_error(exc: httpx.HTTPStatusError, st: ProviderState) -> tuple
 
     if code == 429:
         st.consecutive_429 += 1
+        retry_after = 0.0
+        raw_ra = str(exc.response.headers.get("retry-after", "") or "").strip()
+        if raw_ra:
+            try:
+                retry_after = max(1.0, float(raw_ra))
+            except ValueError:
+                retry_after = 0.0
+        is_netra = st.config.provider_group == "netra" or "netra.sh" in st.config.base_url.lower()
+        if is_netra:
+            wait_s = retry_after or min(60.0, 15.0 * st.consecutive_429)
+            return (
+                "HTTP 429 rate_limit",
+                f"Batas 30 RPM Netra tercapai, jeda {int(wait_s)}s lalu coba lagi",
+                False,
+                wait_s,
+            )
         if st.consecutive_429 >= 3:
             return (
                 "HTTP 429 quota_exhausted",
@@ -161,7 +177,7 @@ def _classify_http_error(exc: httpx.HTTPStatusError, st: ProviderState) -> tuple
             "HTTP 429 rate_limit",
             "Kena limit/kuota sementara, otomatis pindah ke model berikutnya",
             False,
-            60.0,
+            retry_after or 60.0,
         )
 
     if code in _TRANSIENT_HTTP_CODES or code >= 500:

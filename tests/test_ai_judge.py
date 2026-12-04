@@ -758,3 +758,35 @@ def test_ai_warnings_and_events_include_timestamps() -> None:
     assert len(judge.recent_events) == 1
     assert judge.recent_events[0]["code"] == "AI_RATE_LIMIT"
     assert isinstance(judge.recent_events[0]["timestamp"], float)
+
+
+def test_netra_shorthand_priority_429_recovery_and_dossier_summary(monkeypatch) -> None:
+    monkeypatch.setenv("NETRA_API_KEY", "netra-key-1234")
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-key-5678")
+    cfg = load_config(env_path=None)
+    assert cfg.ai_providers[0].name == "netra:deepseek/deepseek-v4.1-flash:uncensored"
+    assert cfg.ai_providers[0].base_url == "https://api.netra.sh/v1"
+
+    from judol_hunter.services.ai_client import ProviderState, _classify_http_error
+
+    st = ProviderState(config=cfg.ai_providers[0])
+    req = httpx.Request("POST", "https://api.netra.sh/v1/chat/completions")
+    resp = httpx.Response(429, headers={"Retry-After": "12"}, json={"error": "RPM limit"}, request=req)
+    http_err = httpx.HTTPStatusError("429", request=req, response=resp)
+    for _ in range(3):
+        err_code, _, disable, wait_s = _classify_http_error(http_err, st)
+        assert disable is False
+        assert wait_s <= 60.0
+        assert "429" in err_code
+
+    judge = MultiProviderAIJudge((cfg.ai_providers[0],))
+
+    async def fake_send(_cfg, system_prompt, user_msg, max_tokens=None):
+        return '{"category_claim": "judol", "summary_id": "Portal judol aktif Indonesia.", "payment_items": [{"metode": "Bank", "detail": "BCA 12345678", "atas_nama": "PT ABC", "catatan": "Utama"}]}'
+
+    monkeypatch.setattr(judge, "_send_completion", fake_send)
+    res = asyncio.run(judge.summarize_investigation_with_ai({"seed_domain": "contoh88.xyz", "page_title": "CONTOH88"}))
+    assert res["ai_used"] == ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"]
+    assert res["category_suggestion"] == "judol"
+    assert len(res["payment_notes"]) == 1
+    asyncio.run(judge.aclose())
