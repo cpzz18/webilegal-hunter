@@ -310,3 +310,224 @@ def test_coordinator_stops_recursive_snowball_and_reports_network_block_warning(
             assert "VERIFIER_NETWORK_BLOCKED" in codes
     finally:
         repo.close()
+
+
+def test_urlscan_limit_auth_and_unavailable_emit_notifications_and_stop_cycle(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    import httpx
+    from judol_hunter.services import collectors as col_mod
+
+    raw_secret = "secret-urlscan-key-9876"
+    repo = Repository(tmp_path / "urlscan.db")
+    sink = ReadyFileSink(tmp_path / "ready.csv")
+    cfg = Config(
+        db_path=tmp_path / "urlscan.db",
+        ready_csv_path=tmp_path / "ready.csv",
+        ready_txt_path=tmp_path / "ready.txt",
+        urlscan_api_key=raw_secret,
+    )
+
+    state = {"mode": "429", "calls": 0}
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: dict, headers: dict[str, str] | None = None) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.headers = headers or {}
+            self.text = str(payload)
+
+        def json(self) -> dict:
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        async def get(self, url: str, params=None, headers=None):
+            state["calls"] += 1
+            mode = state["mode"]
+            if mode == "429":
+                return FakeResp(429, {"message": "Rate limit exceeded"}, headers={"Retry-After": "45"})
+            if mode == "401":
+                return FakeResp(401, {"message": "Invalid API key"})
+            if mode == "503":
+                return FakeResp(503, {"message": "Service temporarily unavailable"})
+            return FakeResp(200, {"results": []})
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    async def no_sleep(_sec: float) -> None:
+        return None
+
+    monkeypatch.setattr(col_mod.asyncio, "sleep", no_sleep)
+
+    try:
+        app = create_app(cfg, repo=repo, sink=sink)
+        with TestClient(app) as client:
+            # 1. HTTP 429 must stop remaining queries after call #1 & skip ip_pivots in same cycle.
+            res_429 = client.post(
+                "/api/scrape/run",
+                json={"sources": ["urlscan", "pivots"], "custom_queries": ['page.title:"a"', 'page.title:"b"']},
+            )
+            assert res_429.status_code == 200
+            run_data = res_429.json()["data"]
+            assert state["calls"] == 1
+            assert run_data["urlscan"]["status"] == "rate_limited"
+            assert run_data["urlscan"]["error_code"] == "URLSCAN_RATE_LIMIT"
+            assert run_data["ip_pivots"]["status"] == "skipped"
+
+            stats_429 = client.get("/api/stats").json()["data"]
+            assert stats_429["notifications"][0]["code"] == "URLSCAN_RATE_LIMIT"
+            assert "****9876" in stats_429["notifications"][0]["message"]
+            assert raw_secret not in str(stats_429)
+            assert any(w["code"] == "URLSCAN_RATE_LIMIT" and w.get("is_limit") is True for w in stats_429["warnings"])
+
+            # 2. HTTP 401 emits URLSCAN_AUTH_ERROR (simulate cooldown elapsed on the same key).
+            app.state.coordinator._urlscan_pool._states[0].cooldown_until = 0.0
+            state.update({"mode": "401", "calls": 0})
+            res_401 = client.post("/api/scrape/run", json={"sources": ["urlscan"], "custom_queries": ['page.title:"a"']})
+            assert res_401.json()["data"]["urlscan"]["error_code"] == "URLSCAN_AUTH_ERROR"
+            stats_401 = client.get("/api/stats").json()["data"]
+            assert stats_401["notifications"][0]["code"] == "URLSCAN_AUTH_ERROR"
+            assert any(w["code"] == "URLSCAN_AUTH_ERROR" and w["level"] == "error" for w in stats_401["warnings"])
+
+            # 3. All 503 emits URLSCAN_UNAVAILABLE (simulate fresh replacement key enabled).
+            app.state.coordinator._urlscan_pool._states[0].disabled = False
+            state.update({"mode": "503", "calls": 0})
+            res_503 = client.post("/api/scrape/run", json={"sources": ["urlscan"], "custom_queries": ['page.title:"a"', 'page.title:"b"']})
+            assert state["calls"] == 2
+            assert res_503.json()["data"]["urlscan"]["error_code"] == "URLSCAN_UNAVAILABLE"
+            stats_503 = client.get("/api/stats").json()["data"]
+            assert stats_503["notifications"][0]["code"] == "URLSCAN_UNAVAILABLE"
+
+            # 4. Subsequent HTTP 200 clears active warning while retaining notification history.
+            state.update({"mode": "200", "calls": 0})
+            res_ok = client.post("/api/scrape/run", json={"sources": ["urlscan"], "custom_queries": ['page.title:"a"']})
+            assert res_ok.json()["data"]["urlscan"]["status"] == "ok"
+            stats_ok = client.get("/api/stats").json()["data"]
+            assert stats_ok["workers"]["urlscan_health"]["status"] == "ok"
+            assert not any(w.get("source") == "urlscan" for w in stats_ok["warnings"])
+            assert len(stats_ok["notifications"]) == 3
+    finally:
+        repo.close()
+
+
+def test_urlscan_multi_key_failover_notifies_and_switches_cleanly(tmp_path: Path, monkeypatch) -> None:
+    import httpx
+    from judol_hunter.config import load_config
+    from judol_hunter.services import collectors as col_mod
+
+    monkeypatch.setenv("HUNTER_DB_PATH", str(tmp_path / "mk.db"))
+    monkeypatch.setenv("HUNTER_READY_CSV", str(tmp_path / "ready.csv"))
+    monkeypatch.setenv("HUNTER_READY_TXT", str(tmp_path / "ready.txt"))
+    monkeypatch.setenv("HUNTER_URLSCAN_API_KEY", "urlscan-first-1111, urlscan-second-2222, urlscan-first-1111")
+    cfg = load_config(env_path=None)
+    assert cfg.urlscan_api_keys == ("urlscan-first-1111", "urlscan-second-2222")
+    assert cfg.urlscan_api_key == "urlscan-first-1111"
+
+    repo = Repository(cfg.db_path)
+    sink = ReadyFileSink(cfg.ready_csv_path, cfg.ready_txt_path)
+    used_keys: list[str] = []
+    phase = {"exhaust_second": False}
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: dict, headers: dict[str, str] | None = None) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.headers = headers or {}
+            self.text = str(payload)
+
+        def json(self) -> dict:
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        async def get(self, url: str, params=None, headers=None):
+            used_key = (headers or {}).get("API-Key", "")
+            used_keys.append(used_key)
+            if used_key == "urlscan-first-1111":
+                return FakeResp(429, {"message": "Daily quota reached"}, headers={"Retry-After": "120"})
+            if phase["exhaust_second"]:
+                return FakeResp(401, {"message": "Key revoked"})
+            return FakeResp(200, {"results": [{"page": {"url": "https://gacor-cadangan88.cfd/"}}]})
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    async def no_sleep(_sec: float) -> None:
+        return None
+
+    monkeypatch.setattr(col_mod.asyncio, "sleep", no_sleep)
+
+    try:
+        app = create_app(cfg, repo=repo, sink=sink)
+        with TestClient(app) as client:
+            # Key #1 hits 429 -> notifies about key #1 AND retries same query on key #2 cleanly!
+            res = client.post(
+                "/api/scrape/run",
+                json={"sources": ["urlscan"], "custom_queries": ['page.title:"slot"']},
+            )
+            assert res.status_code == 200
+            u_data = res.json()["data"]["urlscan"]
+            assert u_data["status"] == "ok"
+            assert u_data["inserted"] == 1
+            assert used_keys == ["urlscan-first-1111", "urlscan-second-2222"]
+
+            stats = client.get("/api/stats").json()["data"]
+            # No active fatal warning because key #2 took over seamlessly, yet popup notification fired for key #1!
+            assert not any(w.get("source") == "urlscan" for w in stats["warnings"])
+            assert stats["workers"]["urlscan_health"]["ready_keys"] == 1
+            assert stats["workers"]["urlscan_health"]["total_keys"] == 2
+            assert len(stats["notifications"]) == 1
+            notif = stats["notifications"][0]
+            assert notif["code"] == "URLSCAN_RATE_LIMIT"
+            assert "****1111" in notif["message"]
+            assert "****2222" in notif["message"]
+            assert "urlscan-first-1111" not in str(stats)
+            assert "urlscan-second-2222" not in str(stats)
+
+            # Next, key #2 gets 401 -> all keys exhausted -> active warning + stops pivots.
+            phase["exhaust_second"] = True
+            res2 = client.post(
+                "/api/scrape/run",
+                json={"sources": ["urlscan", "pivots"], "custom_queries": ['page.title:"slot"']},
+            )
+            run2 = res2.json()["data"]
+            assert run2["urlscan"]["status"] == "auth_error"
+            assert run2["ip_pivots"]["status"] == "skipped"
+            stats2 = client.get("/api/stats").json()["data"]
+            assert stats2["workers"]["urlscan_health"]["ready_keys"] == 0
+            assert stats2["notifications"][0]["code"] == "URLSCAN_AUTH_ERROR"
+            assert "****2222" in stats2["notifications"][0]["message"]
+            assert any(w["code"] == "URLSCAN_AUTH_ERROR" and w.get("is_limit") is True for w in stats2["warnings"])
+
+            # Inbox survives simulated server restart on the same SQLite DB & marks read persistently.
+            mark_resp = client.post("/api/notifications/read")
+            assert mark_resp.status_code == 200
+            assert mark_resp.json()["data"]["marked_read"] >= 2
+    finally:
+        repo.close()
+
+    restarted_repo = Repository(cfg.db_path)
+    try:
+        restarted_app = create_app(cfg, repo=restarted_repo, sink=ReadyFileSink(cfg.ready_csv_path, cfg.ready_txt_path))
+        with TestClient(restarted_app) as restarted_client:
+            restarted_stats = restarted_client.get("/api/stats").json()["data"]
+            notifs = restarted_stats["notifications"]
+            assert len(notifs) == 2
+            assert all(isinstance(n["timestamp"], float) and n["is_read"] is True for n in notifs)
+    finally:
+        restarted_repo.close()

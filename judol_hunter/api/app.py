@@ -155,17 +155,23 @@ def create_app(
     @app.get("/api/stats")
     async def get_stats() -> dict[str, Any]:
         stats_data = await asyncio.to_thread(db_repo.get_stats)
+        notifs_data = await asyncio.to_thread(coordinator.notifications)
         return _envelope(
             {
                 "stats": stats_data,
                 "workers": coordinator.status(),
                 "ai_providers": ai_judge.status_snapshot(),
                 "warnings": coordinator.warnings(),
-                "notifications": coordinator.notifications(),
+                "notifications": notifs_data,
                 "proxy_configured": bool(config.proxy_url),
                 "sheet_urls": coordinator.get_sheet_urls(),
             }
         )
+
+    @app.post("/api/notifications/read")
+    async def mark_notifications_read() -> dict[str, Any]:
+        marked = await asyncio.to_thread(coordinator.mark_notifications_read)
+        return _envelope({"marked_read": marked}, message="Semua notifikasi ditandai dibaca")
 
     @app.post("/api/workers/start")
     async def start_workers(payload: WorkerToggleRequest) -> dict[str, Any]:

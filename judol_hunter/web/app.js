@@ -125,7 +125,7 @@ function renderNotificationModal() {
   if (!state.notificationsHistory.length) {
     const empty = document.createElement("div");
     empty.className = "submeta";
-    empty.textContent = "Belum ada riwayat model AI terkena limit.";
+    empty.textContent = "Belum ada riwayat limit AI atau URLScan.";
     list.appendChild(empty);
     return;
   }
@@ -157,50 +157,39 @@ function renderNotificationModal() {
   }
 }
 
-function syncNotifications(items, warnings) {
+const _POPUP_NOTIF_CODES = new Set([
+  "AI_RATE_LIMIT",
+  "URLSCAN_RATE_LIMIT",
+  "URLSCAN_AUTH_ERROR",
+  "URLSCAN_UNAVAILABLE",
+]);
+
+function syncNotifications(items) {
   const normalized = [];
   for (const ev of items || []) {
-    if (!ev || !ev.id || ev.code !== "AI_RATE_LIMIT") continue;
+    if (!ev || !ev.id || !_POPUP_NOTIF_CODES.has(ev.code)) continue;
     normalized.push(ev);
-  }
-  for (const w of warnings || []) {
-    if (!w || !w.is_limit) continue;
-    const tsBucket = Math.floor(Number(w.timestamp || 0));
-    const keyScope = String(w.model || "all");
-    normalized.push({
-      id: `warn-${w.code}-${keyScope}-${tsBucket}`,
-      level: w.level || "warning",
-      code: w.code,
-      title:
-        w.code === "ALL_AI_DOWN" ? "Semua model AI limit" : `AI limit: ${keyScope}`,
-      message: w.message,
-      timestamp: Number(w.timestamp || Date.now() / 1000),
-      isWarning: true,
-    });
   }
 
   normalized.sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0));
   state.notificationsHistory = normalized.slice(0, 50);
 
+  const modalOpen = $("notif-modal-backdrop").classList.contains("is-open");
+  state.unreadNotifCount = modalOpen
+    ? 0
+    : normalized.filter((ev) => !ev.is_read).length;
+
   const freshItems = [];
   for (const ev of normalized) {
     if (state.seenNotifIds.has(ev.id)) continue;
     state.seenNotifIds.add(ev.id);
-    if (!state.notifBooted) {
-      if (ev.isWarning || ev.code === "AI_RATE_LIMIT") {
-        freshItems.push(ev);
-      }
-    } else {
+    if (!ev.is_read) {
       freshItems.push(ev);
     }
   }
   state.notifBooted = true;
 
   if (freshItems.length) {
-    const modalOpen = $("notif-modal-backdrop").classList.contains("is-open");
-    if (!modalOpen) {
-      state.unreadNotifCount += freshItems.length;
-    }
     for (const ev of freshItems.slice(0, 4).reverse()) {
       pushPopup({
         id: ev.id,
@@ -213,7 +202,7 @@ function syncNotifications(items, warnings) {
     }
   }
   updateNotifBadge();
-  if ($("notif-modal-backdrop").classList.contains("is-open")) {
+  if (modalOpen) {
     renderNotificationModal();
   }
 }
@@ -455,7 +444,7 @@ async function refreshStats() {
       }
       warningPanel.appendChild(item);
     }
-    syncNotifications(data.notifications || [], warnings);
+    syncNotifications(data.notifications || []);
 
     const srcBox = $("source-stats");
     srcBox.textContent = "";
@@ -680,19 +669,24 @@ function wireEvents() {
     $("btn-notif-history").focus();
   };
 
-  $("btn-notif-history").addEventListener("click", () => {
+  const markInboxRead = () => {
     state.unreadNotifCount = 0;
+    state.notificationsHistory.forEach((ev) => {
+      ev.is_read = true;
+    });
     updateNotifBadge();
+    api("/api/notifications/read", { method: "POST" }).catch(() => {});
+  };
+
+  $("btn-notif-history").addEventListener("click", () => {
+    markInboxRead();
     renderNotificationModal();
     backdrop.classList.add("is-open");
     $("btn-close-notif-modal").focus();
   });
 
   $("btn-close-notif-modal").addEventListener("click", closeModal);
-  $("btn-mark-notif-read").addEventListener("click", () => {
-    state.unreadNotifCount = 0;
-    updateNotifBadge();
-  });
+  $("btn-mark-notif-read").addEventListener("click", markInboxRead);
   backdrop.addEventListener("click", (ev) => {
     if (ev.target === backdrop) closeModal();
   });

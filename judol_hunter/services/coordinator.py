@@ -14,6 +14,7 @@ from judol_hunter.domain.canonical import normalize_url
 from judol_hunter.services.ai_judge import MultiProviderAIJudge
 from judol_hunter.services.collectors import (
     URLSCAN_QUERIES,
+    UrlscanKeyPool,
     collect_urlscan,
     collect_urlscan_ip_pivots,
     ingest_raw_urls,
@@ -26,6 +27,16 @@ from judol_hunter.storage.repository import Repository, VerificationRecord, utc_
 logger = logging.getLogger("judol_hunter.coordinator")
 _SETTINGS_SHEETS_KEY = "optional_sheet_urls"
 _SNOWBALL_BACKPRESSURE_LIMIT = 20_000
+
+
+def _mask_api_key(raw: str) -> str:
+    """Return masked API key safe for logs/UI, never exposing raw secrets."""
+    clean = (raw or "").strip()
+    if not clean:
+        return "tanpa API key"
+    if len(clean) <= 4:
+        return "****"
+    return f"****{clean[-4:]}"
 
 
 class WorkerCoordinator:
@@ -54,6 +65,23 @@ class WorkerCoordinator:
         self._last_sheet_sync_at: float | None = None
         self._last_sheet_error_at: float | None = None
         self._started_at = time.time()
+        effective_keys = config.urlscan_api_keys or (
+            (config.urlscan_api_key,) if config.urlscan_api_key.strip() else ()
+        )
+        self._urlscan_pool = UrlscanKeyPool(effective_keys)
+        self._urlscan_events: deque[dict[str, Any]] = deque(maxlen=20)
+        self._urlscan_seq = 0
+        self._persisted_ai_event_ids: set[str] = set()
+        self._urlscan_state: dict[str, Any] = {
+            "status": "ok",
+            "error_code": "",
+            "message": "",
+            "http_status": 0,
+            "retry_after_seconds": None,
+            "blocked_until": 0.0,
+            "timestamp": None,
+            "api_key_masked": _mask_api_key(effective_keys[0] if effective_keys else ""),
+        }
         self._telemetry: dict[str, Any] = {
             "checked_total": 0,
             "queued_total": 0,
@@ -69,11 +97,35 @@ class WorkerCoordinator:
             "last_batch_duration_s": 0.0,
         }
 
+    def _sync_ai_events_to_repo(self) -> None:
+        for ev in list(self._ai.recent_events):
+            ev_id = str(ev.get("id") or "")
+            if not ev_id or ev_id in self._persisted_ai_event_ids:
+                continue
+            self._persisted_ai_event_ids.add(ev_id)
+            if len(self._persisted_ai_event_ids) > 200:
+                self._persisted_ai_event_ids = {str(x.get("id") or "") for x in self._ai.recent_events}
+            if ev.get("code") != "AI_RATE_LIMIT":
+                continue
+            self._repo.add_notification(
+                code="AI_RATE_LIMIT",
+                level=str(ev.get("level") or "warning"),
+                title=str(ev.get("title") or "AI limit"),
+                message=str(ev.get("message") or ""),
+                source="ai",
+                api_key_masked="",
+                created_at=float(ev.get("timestamp") or time.time()),
+            )
+
     def notifications(self) -> list[dict[str, Any]]:
-        """Return newest AI rate-limit events with timestamps."""
-        items = [ev for ev in self._ai.recent_events if ev.get("code") == "AI_RATE_LIMIT"]
-        items.sort(key=lambda item: float(item.get("timestamp") or 0.0), reverse=True)
-        return items[:40]
+        """Return persisted inbox notifications (AI & URLScan) ordered newest first."""
+        self._sync_ai_events_to_repo()
+        return self._repo.list_notifications(limit=50)
+
+    def mark_notifications_read(self) -> int:
+        """Mark all persisted inbox notifications as read."""
+        self._sync_ai_events_to_repo()
+        return self._repo.mark_notifications_read()
 
     def get_sheet_urls(self) -> list[str]:
         raw = self._repo.get_setting(_SETTINGS_SHEETS_KEY, "")
@@ -105,6 +157,7 @@ class WorkerCoordinator:
             "csv_path": str(self._sink.csv_path),
             "txt_path": str(self._sink.txt_path),
             "verifier_telemetry": dict(self._telemetry),
+            "urlscan_health": {**self._urlscan_state, **self._urlscan_pool.snapshot()},
         }
 
     async def sync_sheets_if_configured(self) -> dict[str, Any]:
@@ -180,6 +233,18 @@ class WorkerCoordinator:
                         "timestamp": self._telemetry["last_batch_at"] or time.time(),
                     }
                 )
+        if self._urlscan_state.get("status") != "ok":
+            err_code = str(self._urlscan_state.get("error_code") or "URLSCAN_UNAVAILABLE")
+            warnings.append(
+                {
+                    "level": "error" if err_code == "URLSCAN_AUTH_ERROR" else "warning",
+                    "code": err_code,
+                    "source": "urlscan",
+                    "is_limit": True,
+                    "message": str(self._urlscan_state.get("message") or ""),
+                    "timestamp": self._urlscan_state.get("timestamp") or time.time(),
+                }
+            )
         return warnings
 
     async def start(self, enable_verifier: bool = True, enable_collectors: bool = False) -> None:
@@ -212,6 +277,112 @@ class WorkerCoordinator:
         self.verifier_running = False
         self.collectors_running = False
 
+    def _record_urlscan_result(self, res: dict[str, Any], phase: str) -> None:
+        raw_events = list(res.get("events") or [])
+        for ev in raw_events:
+            self._urlscan_seq += 1
+            ev_ts = float(ev.get("timestamp") or time.time())
+            item = {
+                **ev,
+                "id": f"urlscan-{self._urlscan_seq}-{int(ev_ts * 1000)}",
+            }
+            self._urlscan_events.append(item)
+            self._repo.add_notification(
+                code=str(item.get("code") or "URLSCAN_RATE_LIMIT"),
+                level=str(item.get("level") or "warning"),
+                title=str(item.get("title") or "URLScan limit"),
+                message=str(item.get("message") or ""),
+                source="urlscan",
+                api_key_masked=str(item.get("api_key_masked") or ""),
+                created_at=ev_ts,
+            )
+
+        res_status = str(res.get("status") or "ok")
+        pool_snap = self._urlscan_pool.snapshot()
+        key_masked = _mask_api_key(self._cfg.urlscan_api_key)
+        now = time.time()
+        if res_status == "ok":
+            self._urlscan_state.update(
+                {
+                    "status": "ok",
+                    "error_code": "",
+                    "message": "",
+                    "http_status": int(res.get("http_status") or 0),
+                    "retry_after_seconds": None,
+                    "blocked_until": 0.0,
+                    "timestamp": now,
+                    "api_key_masked": key_masked,
+                }
+            )
+            return
+
+        err_code = str(res.get("error_code") or "URLSCAN_UNAVAILABLE")
+        http_status = int(res.get("http_status") or 0)
+        detail = str(res.get("error_message") or "").strip()
+        retry_after = res.get("retry_after_seconds")
+
+        if err_code == "URLSCAN_RATE_LIMIT":
+            title = "URLScan limit"
+            retry_note = f" Coba lagi dalam ~{int(retry_after)} detik." if retry_after else ""
+            scope_note = (
+                f"Semua {pool_snap['total_keys']} API key URLScan limit"
+                if pool_snap["total_keys"] > 1
+                else f"API key URLScan ({key_masked}) terkena limit pencarian"
+            )
+            message = f"{scope_note} (HTTP {http_status or 429}).{retry_note}"
+            level = "warning"
+        elif err_code == "URLSCAN_AUTH_ERROR":
+            title = "API key URLScan ditolak"
+            scope_note = (
+                f"Semua {pool_snap['total_keys']} API key URLScan ditolak"
+                if pool_snap["total_keys"] > 1
+                else f"API key URLScan ({key_masked}) tidak valid atau dicabut"
+            )
+            message = f"{scope_note} (HTTP {http_status or 401}); cek HUNTER_URLSCAN_API_KEY."
+            level = "error"
+        else:
+            title = "URLScan tidak dapat mencari"
+            detail_note = f": {detail[:100]}" if detail else ""
+            message = f"Pencarian urlscan ({phase}) gagal total{detail_note}"
+            level = "warning"
+
+        blocked_until = now + float(retry_after) if retry_after else 0.0
+        self._urlscan_state.update(
+            {
+                "status": res_status,
+                "error_code": err_code,
+                "message": message,
+                "http_status": http_status,
+                "retry_after_seconds": retry_after,
+                "blocked_until": blocked_until,
+                "timestamp": now,
+                "api_key_masked": key_masked,
+            }
+        )
+        if not raw_events and res_status == "unavailable":
+            self._urlscan_seq += 1
+            self._urlscan_events.append(
+                {
+                    "id": f"urlscan-{self._urlscan_seq}-{int(now * 1000)}",
+                    "level": level,
+                    "code": err_code,
+                    "title": title,
+                    "message": message,
+                    "timestamp": now,
+                    "source": "urlscan",
+                    "api_key_masked": key_masked,
+                }
+            )
+            self._repo.add_notification(
+                code=err_code,
+                level=level,
+                title=title,
+                message=message,
+                source="urlscan",
+                api_key_masked=key_masked,
+                created_at=now,
+            )
+
     async def run_collectors_once(
         self,
         sources: list[str] | None = None,
@@ -221,23 +392,50 @@ class WorkerCoordinator:
 
         selected = set(sources or ["urlscan", "pivots"])
         summary: dict[str, Any] = {"ran_at": utc_now_iso(), "sheets": sheet_res}
+        urlscan_failed_code = ""
 
         if "urlscan" in selected:
             custom = [q.strip() for q in (custom_queries or []) if q.strip()]
             queries = tuple(custom) if custom else URLSCAN_QUERIES
-            summary["urlscan"] = await collect_urlscan(
+            urlscan_res = await collect_urlscan(
                 self._repo,
                 api_key=self._cfg.urlscan_api_key,
                 queries=queries,
                 proxy_url=self._cfg.proxy_url,
+                key_pool=self._urlscan_pool,
             )
+            summary["urlscan"] = urlscan_res
+            self._record_urlscan_result(urlscan_res, "urlscan")
+            if urlscan_res.get("status") != "ok":
+                urlscan_failed_code = str(urlscan_res.get("error_code") or "URLSCAN_UNAVAILABLE")
+
         if "pivots" in selected:
-            summary["ip_pivots"] = await collect_urlscan_ip_pivots(
-                self._repo,
-                api_key=self._cfg.urlscan_api_key,
-                proxy_url=self._cfg.proxy_url,
-                extra_ips=list(self._recent_pivot_ips),
-            )
+            if (
+                urlscan_failed_code in ("URLSCAN_RATE_LIMIT", "URLSCAN_AUTH_ERROR")
+                and not self._urlscan_pool.has_available_key()
+            ):
+                summary["ip_pivots"] = {
+                    "inserted": 0,
+                    "duplicates": 0,
+                    "pivoted_ips": 0,
+                    "status": "skipped",
+                    "error_code": urlscan_failed_code,
+                    "http_status": summary["urlscan"].get("http_status", 0),
+                    "error_message": "Dilewati karena semua API key urlscan limit/ditolak",
+                    "retry_after_seconds": summary["urlscan"].get("retry_after_seconds"),
+                    "events": [],
+                }
+            else:
+                pivots_res = await collect_urlscan_ip_pivots(
+                    self._repo,
+                    api_key=self._cfg.urlscan_api_key,
+                    proxy_url=self._cfg.proxy_url,
+                    extra_ips=list(self._recent_pivot_ips),
+                    key_pool=self._urlscan_pool,
+                )
+                summary["ip_pivots"] = pivots_res
+                if not urlscan_failed_code:
+                    self._record_urlscan_result(pivots_res, "ip_pivot")
 
         self.last_collector_run = summary
         return summary
