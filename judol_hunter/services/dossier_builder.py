@@ -6,11 +6,12 @@ import base64
 import io
 import json
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from fpdf import FPDF
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 from judol_hunter.config import Config
 from judol_hunter.domain.fingerprint import (
@@ -21,6 +22,9 @@ from judol_hunter.domain.fingerprint import (
 )
 
 MAX_PDF_BYTES = 25 * 1024 * 1024  # 25 MB official handbook limit
+MAX_EVIDENCE_FILE_BYTES = 8 * 1024 * 1024
+MAX_EVIDENCE_TOTAL_BYTES = 20 * 1024 * 1024
+MAX_EVIDENCE_FILES = 20
 
 _CHAR_REPLACEMENTS = str.maketrans(
     {
@@ -55,13 +59,19 @@ def _decode_image_payload(raw_data: str, max_dim: int = 1600, jpeg_quality: int 
     if "," in clean and clean.lower().startswith("data:"):
         clean = clean.split(",", 1)[1]
     try:
-        raw_bytes = base64.b64decode(clean, validate=False)
-    except Exception:
-        return None
+        raw_bytes = base64.b64decode(clean, validate=True)
+    except (ValueError, base64.binascii.Error) as exc:
+        raise ValueError("Bukti gambar bukan Base64/data URL yang valid") from exc
     if len(raw_bytes) < 32:
-        return None
+        raise ValueError("File bukti gambar kosong atau rusak")
+    if len(raw_bytes) > MAX_EVIDENCE_FILE_BYTES:
+        raise ValueError("Ukuran setiap gambar bukti maksimal 8 MB")
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img:
+            if img.format not in {"PNG", "JPEG", "WEBP"}:
+                raise ValueError("Format bukti harus PNG, JPEG, atau WebP")
+            if img.width * img.height > 40_000_000:
+                raise ValueError("Resolusi gambar bukti terlalu besar")
             if img.mode in ("RGBA", "P", "LA"):
                 bg = Image.new("RGB", img.size, (255, 255, 255))
                 bg.paste(img.convert("RGBA"), mask=img.convert("RGBA").split()[3])
@@ -72,8 +82,16 @@ def _decode_image_payload(raw_data: str, max_dim: int = 1600, jpeg_quality: int 
             out = io.BytesIO()
             img.save(out, format="JPEG", quality=jpeg_quality, optimize=True)
             return out.getvalue()
-    except Exception:
-        return None
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise ValueError("Format bukti harus PNG, JPEG, atau WebP yang valid") from exc
+
+
+def _screenshots_for_slot(screenshots: dict[str, bytes], slot: str) -> list[tuple[str, bytes]]:
+    return [
+        (key, value)
+        for key, value in screenshots.items()
+        if key == slot or key.startswith(f"{slot}__")
+    ]
 
 
 class _DossierPDF(FPDF):
@@ -147,21 +165,19 @@ class _DossierPDF(FPDF):
         if self.get_y() > 175:
             self.add_page()
         self.ln(1)
-        try:
-            self.image(io.BytesIO(img_bytes), w=168)
-            self.ln(1.5)
-            self.set_font("Helvetica", "I", 8)
-            self.set_text_color(95, 105, 120)
-            self.multi_cell(180, 4, _pdf_safe(caption), new_x="LMARGIN", new_y="NEXT")
-            self.ln(2)
-        except Exception:
-            pass
+        self.image(io.BytesIO(img_bytes), w=168)
+        self.ln(1.5)
+        self.set_font("Helvetica", "I", 8)
+        self.set_text_color(95, 105, 120)
+        self.multi_cell(180, 4, _pdf_safe(caption), new_x="LMARGIN", new_y="NEXT")
+        self.ln(2)
 
 
 def _render_evidence_sections(
     pdf: _DossierPDF,
     *,
     investigation: dict[str, Any],
+    generated_at: str,
     screenshots: dict[str, bytes],
     abuse_tickets: list[dict[str, str]],
     non_claimed_notes: str,
@@ -198,7 +214,17 @@ def _render_evidence_sections(
             ("Permalink Arsip", investigation.get("urlscan_permalink") or "-"),
         ]
     )
-    pdf.embed_screenshot(screenshots.get("main"), f"Screenshot Utama | URL: {investigation.get('target_url', '')} | Diambil: {investigation.get('found_at', '')}")
+    for index, (_, image) in enumerate(_screenshots_for_slot(screenshots, "main"), start=1):
+        observed_at = investigation.get("found_at")
+        observation_note = (
+            f"Waktu observasi investigasi: {observed_at}"
+            if observed_at
+            else "Waktu observasi tidak tercatat"
+        )
+        pdf.embed_screenshot(
+            image,
+            f"Screenshot Utama {index} | URL: {investigation.get('target_url', '')} | {observation_note}",
+        )
 
     # --- Section 3: Elemen Judol & Fingerprint + Mirror ---
     _mark(("EVID_KEYWORD", "EVID_FINGERPRINT"))
@@ -214,12 +240,14 @@ def _render_evidence_sections(
         ]
     )
     mirrors = investigation.get("mirror_links") or []
-    if mirrors:
+    link_shots = _screenshots_for_slot(screenshots, "link_alt")
+    if mirrors or link_shots:
         _mark(("LINK_ALT",))
         pdf.set_font("Helvetica", "B", 9)
         pdf.cell(180, 5, "Tautan Link Alternatif / Mirror Terdeteksi:", new_x="LMARGIN", new_y="NEXT")
-        pdf.code_block("\n".join(mirrors[:15]))
-        pdf.embed_screenshot(screenshots.get("link_alt"), f"Screenshot Halaman Link Alternatif | {investigation.get('seed_domain', '')}")
+        pdf.code_block("\n".join(mirrors[:15]) or "(belum terdeteksi otomatis)")
+        for index, (_, image) in enumerate(link_shots, start=1):
+            pdf.embed_screenshot(image, f"Screenshot Halaman Link Alternatif {index} | {investigation.get('seed_domain', '')}")
 
     # --- Section 4: Klaster Operator ---
     pdf.add_page()
@@ -277,7 +305,8 @@ def _render_evidence_sections(
     else:
         pdf.set_font("Helvetica", "", 9)
         pdf.multi_cell(180, 5, "Belum ditemukan instrumen pembayaran terbuka tanpa login otomatis; lihat screenshot /deposit bila dilampirkan.", new_x="LMARGIN", new_y="NEXT")
-    pdf.embed_screenshot(screenshots.get("deposit"), f"Screenshot Halaman Deposit / Pembayaran | {investigation.get('seed_domain', '')}")
+    for index, (_, image) in enumerate(_screenshots_for_slot(screenshots, "deposit"), start=1):
+        pdf.embed_screenshot(image, f"Screenshot Halaman Deposit / Pembayaran {index} | {investigation.get('seed_domain', '')}")
 
     # --- Section 6 & 7: Iklan, Pelacak & Klaim Legal ---
     pdf.add_page()
@@ -298,7 +327,8 @@ def _render_evidence_sections(
     legal_list = investigation.get("legal_claims") or []
     if legal_list:
         pdf.code_block("\n".join(f"- {item.get('klaim', '')}: {item.get('detail', '')}" for item in legal_list))
-    pdf.embed_screenshot(screenshots.get("ads"), f"Screenshot Rantai Iklan / Redirect | {investigation.get('seed_domain', '')}")
+    for index, (_, image) in enumerate(_screenshots_for_slot(screenshots, "ads"), start=1):
+        pdf.embed_screenshot(image, f"Screenshot Rantai Iklan / Redirect {index} | {investigation.get('seed_domain', '')}")
 
     # --- Section 8: Pemeriksaan Lebih Dalam Read-Only ---
     pdf.add_page()
@@ -315,7 +345,8 @@ def _render_evidence_sections(
             pdf.set_font("Helvetica", "B", 9)
             pdf.cell(180, 5, _pdf_safe(f"Cuplikan {p['target']} ({p['kind']}):"), new_x="LMARGIN", new_y="NEXT")
             pdf.code_block(str(p["excerpt"]), font_size=7)
-    pdf.embed_screenshot(screenshots.get("deep"), f"Screenshot Pemeriksaan Aset Publik | {investigation.get('seed_domain', '')}")
+    for index, (_, image) in enumerate(_screenshots_for_slot(screenshots, "deep"), start=1):
+        pdf.embed_screenshot(image, f"Screenshot Pemeriksaan Aset Publik {index} | {investigation.get('seed_domain', '')}")
 
     # --- Section 9: Tindakan Abuse & Status Baseline ---
     pdf.add_page()
@@ -323,14 +354,24 @@ def _render_evidence_sections(
     pdf.section_heading("8. Laporan Abuse, Tindakan, & Baseline Efek")
     if abuse_tickets:
         t_lines = [
-            f"{t.get('jalur', '-'):<18} | {t.get('tujuan', '-'):<26} | Ref: {t.get('ref_id', '-')} | {t.get('status', 'Terkirim')}"
+            f"{t.get('jalur', '-'):<18} | {t.get('tujuan', '-'):<26} | Ref: {t.get('ref_id', '-')} | {t.get('status', 'Terkirim')} | hasil: {t.get('outcome') or '-'}"
             for t in abuse_tickets
         ]
         pdf.code_block("\n".join(t_lines))
     else:
         pdf.set_font("Helvetica", "", 9)
         pdf.multi_cell(180, 5, "Belum ada tiket abuse yang dilaporkan pada revisi ini (opsional, dapat ditambah via revisi bukti).", new_x="LMARGIN", new_y="NEXT")
-    pdf.embed_screenshot(screenshots.get("abuse"), f"Screenshot Konfirmasi Tiket Abuse / Aduan | {investigation.get('seed_domain', '')}")
+    for ticket in abuse_tickets:
+        ticket_id = str(ticket.get("ticket_id") or "")
+        if not ticket_id:
+            continue
+        for index, (_, image) in enumerate(_screenshots_for_slot(screenshots, f"abuse_ticket_{ticket_id}"), start=1):
+            pdf.embed_screenshot(
+                image,
+                f"Bukti tiket {ticket.get('ref_id') or '-'} ({ticket.get('jalur') or '-'}) {index}",
+            )
+    for index, (_, image) in enumerate(_screenshots_for_slot(screenshots, "abuse"), start=1):
+        pdf.embed_screenshot(image, f"Bukti Abuse Tambahan {index} | {investigation.get('seed_domain', '')}")
 
     base = investigation.get("baseline_status") or {}
     pdf.section_heading("9. Status Efek Saat Submit (Baseline) & Metode AI")
@@ -339,8 +380,9 @@ def _render_evidence_sections(
             ("DNS A Active", f"{base.get('dns_active')} ({base.get('a_records', '-')})"),
             ("HTTP Status Saat Submit", str(base.get("http_status", 0))),
             ("Baseline Checked At", str(base.get("checked_at", "-"))),
+            ("Dossier Generated At (UTC)", generated_at),
             ("Safe Browsing", str(base.get("safe_browsing", "-"))),
-            ("AI Digunakan (Wajib)", ", ".join((investigation.get("ai_summary") or {}).get("ai_used") or ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"])),
+            ("AI Digunakan", ", ".join((investigation.get("ai_summary") or {}).get("ai_used") or ["Tidak tercatat"])),
             ("Yang Tidak Diklaim", non_claimed_notes or "Eksploitasi sistem/tulis data; isi database tidak diakses."),
         ]
     )
@@ -355,6 +397,7 @@ def _build_pdf_document(
     clean_cat: str,
     revision: int,
     investigation: dict[str, Any],
+    generated_at: str,
     claims_payload: dict[str, Any],
     summary_text: str,
     breakdown_raw: int,
@@ -402,7 +445,7 @@ def _build_pdf_document(
     pdf.multi_cell(
         180,
         4.5,
-        _pdf_safe("Pernyataan Integritas: Seluruh bukti diambil langsung secara read-only tanpa modifikasi DOM atau pemalsuan tiket."),
+        _pdf_safe("Catatan integritas: Bukti gambar dioptimalkan untuk PDF. Tim wajib memverifikasi keaslian, waktu, konteks, serta status tiket sebelum submit."),
         new_x="LMARGIN",
         new_y="NEXT",
     )
@@ -414,6 +457,7 @@ def _build_pdf_document(
     page_map = _render_evidence_sections(
         pdf,
         investigation=investigation,
+        generated_at=generated_at,
         screenshots=merged_shots,
         abuse_tickets=abuse_tickets,
         non_claimed_notes=non_claimed_notes,
@@ -449,10 +493,11 @@ class DossierBuilder:
 
         clean_cat = category_claim.strip().lower()
         if clean_cat not in ALLOWED_CATEGORY_CLAIMS:
-            clean_cat = "judol"
+            raise ValueError(f"Kategori klaim tidak dikenal: {category_claim!r}")
 
         prev_ev = existing_evidence or {}
         tickets = abuse_tickets if abuse_tickets is not None else list(prev_ev.get("abuse_tickets") or [])
+        generated_at = datetime.now(timezone.utc).isoformat()
 
         out_dir = Path(self._cfg.dossier_dir) / f"{submission_id}_{seed}"
         ev_dir = out_dir / "evidence"
@@ -465,13 +510,36 @@ class DossierBuilder:
                 merged_shots[slot] = p.read_bytes()
 
         shot_filenames: dict[str, str] = dict(prev_ev.get("screenshot_files") or {})
-        for slot, b64 in (screenshots_b64 or {}).items():
+        incoming_shots = screenshots_b64 or {}
+        if len(incoming_shots) > MAX_EVIDENCE_FILES:
+            raise ValueError(f"Maksimal {MAX_EVIDENCE_FILES} file bukti per dossier")
+        encoded_total = 0
+        allowed_roots = {"main", "deposit", "link_alt", "abuse", "ads", "deep"}
+        for slot, b64 in incoming_shots.items():
+            slot_key = str(slot).strip()
+            if len(slot_key) > 128:
+                raise ValueError("Nama slot bukti terlalu panjang")
+            root = slot_key.split("__", 1)[0]
+            is_ticket_slot = bool(re.fullmatch(r"abuse_ticket_[a-zA-Z0-9_-]{1,64}", root))
+            if root not in allowed_roots and not is_ticket_slot:
+                raise ValueError(f"Jenis slot bukti tidak dikenal: {slot_key}")
+            encoded = str(b64 or "").strip()
+            if "," in encoded and encoded.lower().startswith("data:"):
+                encoded = encoded.split(",", 1)[1]
+            encoded_total += max(
+                0,
+                (len(encoded) // 4) * 3 - (len(encoded) - len(encoded.rstrip("="))),
+            )
+            if encoded_total > MAX_EVIDENCE_TOTAL_BYTES:
+                raise ValueError("Total gambar bukti yang baru diunggah maksimal 20 MB")
             decoded = _decode_image_payload(b64)
-            if decoded:
-                fname = f"screenshot_{re.sub(r'[^a-z0-9_]+', '_', slot.lower())}.jpg"
-                (ev_dir / fname).write_bytes(decoded)
-                merged_shots[slot] = decoded
-                shot_filenames[slot] = fname
+            if not decoded:
+                raise ValueError(f"Gagal memproses gambar bukti: {slot_key}")
+            safe_slot = re.sub(r"[^a-zA-Z0-9_-]+", "_", slot_key)
+            fname = f"screenshot_{safe_slot}.jpg"
+            (ev_dir / fname).write_bytes(decoded)
+            merged_shots[slot_key] = decoded
+            shot_filenames[slot_key] = fname
 
         (ev_dir / "investigation_raw.json").write_text(
             json.dumps(investigation, ensure_ascii=False, indent=2),
@@ -486,7 +554,7 @@ class DossierBuilder:
 
         ai_used_list = list((investigation.get("ai_summary") or {}).get("ai_used") or [])
         if not ai_used_list:
-            ai_used_list = ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"]
+            ai_used_list = ["Tidak tercatat"]
 
         final_cluster_claim = list(dict.fromkeys(
             normalize_seed_domain(d) or d.lower()
@@ -497,7 +565,7 @@ class DossierBuilder:
         summary_text = (
             summary_override.strip()
             or str((investigation.get("ai_summary") or {}).get("summary_id") or "").strip()
-            or f"Situs {seed} teridentifikasi sebagai target {clean_cat} Indonesia aktif dengan {len(final_cluster_claim) + 1} domain terkait."
+            or f"Ringkasan investigasi belum tercatat untuk {seed}; status dan kategori perlu diverifikasi sebelum submit."
         )
 
         def _make_claims_payload(pmap: dict[str, int]) -> dict[str, Any]:
@@ -513,6 +581,7 @@ class DossierBuilder:
                 "seed_domain": seed,
                 "category_claim": clean_cat,
                 "found_at": str(investigation.get("found_at") or ""),
+                "generated_at": generated_at,
                 "claims": entries,
                 "cluster_claim": final_cluster_claim,
                 "tools_used": ["webilegal-hunter", "curl_cffi", "DoH", "crt.sh", "urlscan.io"],
@@ -532,6 +601,7 @@ class DossierBuilder:
                 clean_cat=clean_cat,
                 revision=revision,
                 investigation=investigation,
+                generated_at=generated_at,
                 claims_payload=claims_payload,
                 summary_text=summary_text,
                 breakdown_raw=breakdown.raw_points,

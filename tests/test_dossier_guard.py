@@ -13,9 +13,12 @@ def test_dossier_guard_clean_pass() -> None:
         seed_domain="slot88indo.cfd",
         selected_codes=["EVID_BASIC", "KLASTER_SIG2", "PAY_BANK", "ACT_TICKET"],
         found_at="2026-12-06T10:00:00+00:00",
-        abuse_tickets=[{"ref_id": "TCK-123"}],
-        screenshot_slots={"main", "deposit", "abuse"},
-        investigation={"cluster": {"total_domains": 4, "has_two_independent_classes": True}},
+        abuse_tickets=[{"ticket_id": "reg1", "jalur": "Abuse registrar", "ref_id": "TCK-123"}],
+        screenshot_slots={"main", "deposit", "abuse_ticket_reg1__proof"},
+        investigation={
+            "cluster": {"total_domains": 4, "has_two_independent_classes": True},
+            "payment_candidates": [{"metode": "Bank"}],
+        },
         netra_configured=True,
         cooldown_remaining_s=0,
         now_utc=now,
@@ -25,8 +28,8 @@ def test_dossier_guard_clean_pass() -> None:
     assert res.warnings == ()
 
 
-def test_dossier_guard_four_fatal_blockers() -> None:
-    bad_seed = evaluate_dossier_guard(seed_domain="not a domain", selected_codes=["EVID_BASIC"])
+def test_dossier_guard_required_blockers() -> None:
+    bad_seed = evaluate_dossier_guard(seed_domain="not a domain", selected_codes=["KLASTER_SIG1"])
     assert bad_seed.ok is False
     assert {b.code for b in bad_seed.blockers} == {"INVALID_SEED_DOMAIN"}
 
@@ -35,15 +38,15 @@ def test_dossier_guard_four_fatal_blockers() -> None:
 
     missing_ref = evaluate_dossier_guard(
         seed_domain="slot88.cfd",
-        selected_codes=["EVID_BASIC", "ACT_TICKET"],
+        selected_codes=["ACT_TICKET"],
         abuse_tickets=[{"ref_id": ""}],
     )
-    assert {b.code for b in missing_ref.blockers} == {"ACT_MISSING_REF_ID"}
+    assert "ACT_MISSING_REF_ID" in {b.code for b in missing_ref.blockers}
 
     dropped_rev = evaluate_dossier_guard(
         seed_domain="slot88.cfd",
-        selected_codes=["EVID_BASIC"],
-        previous_codes=["EVID_BASIC", "KLASTER_SIG2"],
+        selected_codes=["KLASTER_SIG1"],
+        previous_codes=["KLASTER_SIG2"],
         is_revision=True,
         next_revision=2,
     )
@@ -52,8 +55,8 @@ def test_dossier_guard_four_fatal_blockers() -> None:
 
     rev_limit = evaluate_dossier_guard(
         seed_domain="slot88.cfd",
-        selected_codes=["EVID_BASIC"],
-        previous_codes=["EVID_BASIC"],
+        selected_codes=["KLASTER_SIG1"],
+        previous_codes=["KLASTER_SIG1"],
         is_revision=True,
         next_revision=7,
         already_submitted=True,
@@ -66,12 +69,59 @@ def test_dossier_guard_allows_act_milestone_upgrade_on_revision() -> None:
         seed_domain="slot88.cfd",
         selected_codes=["EVID_BASIC", "ACT_ACK"],
         previous_codes=["EVID_BASIC", "ACT_TICKET"],
-        abuse_tickets=[{"ref_id": "TCK-1"}],
+        abuse_tickets=[{
+            "ticket_id": "reg1",
+            "jalur": "Abuse registrar",
+            "ref_id": "TCK-1",
+            "status": "Dibalas",
+        }],
+        screenshot_slots={"main", "abuse_ticket_reg1__reply"},
+        found_at="2026-12-06T10:00:00+00:00",
         is_revision=True,
         next_revision=2,
     )
     assert res.ok is True
     assert res.blockers == ()
+
+
+def test_dossier_guard_requires_two_active_documented_routes_for_multirail() -> None:
+    tickets = [
+        {"ticket_id": "reg1", "jalur": "Abuse registrar", "ref_id": "REG-1", "status": "Terkirim"},
+        {"ticket_id": "host1", "jalur": "Abuse hosting", "ref_id": "HOST-1", "status": "Dibalas"},
+    ]
+    valid = evaluate_dossier_guard(
+        seed_domain="slot88.cfd",
+        selected_codes=["ACT_MULTIRAIL"],
+        abuse_tickets=tickets,
+        screenshot_slots={"abuse_ticket_reg1__sent", "abuse_ticket_host1__reply"},
+    )
+    assert valid.ok is True
+
+    same_route = evaluate_dossier_guard(
+        seed_domain="slot88.cfd",
+        selected_codes=["ACT_MULTIRAIL"],
+        abuse_tickets=[
+            tickets[0],
+            {"ticket_id": "reg2", "jalur": "Abuse registrar", "ref_id": "REG-2", "status": "Terkirim"},
+        ],
+        screenshot_slots={"abuse_ticket_reg1__sent", "abuse_ticket_reg2__sent"},
+    )
+    assert "ACT_MULTIRAIL_EVIDENCE_REQUIRED" in {issue.code for issue in same_route.blockers}
+
+
+def test_dossier_guard_requires_reply_status_for_act_ack() -> None:
+    res = evaluate_dossier_guard(
+        seed_domain="slot88.cfd",
+        selected_codes=["ACT_ACK"],
+        abuse_tickets=[{
+            "ticket_id": "reg1",
+            "jalur": "Abuse registrar",
+            "ref_id": "REG-1",
+            "status": "Terkirim",
+        }],
+        screenshot_slots={"abuse_ticket_reg1__sent"},
+    )
+    assert "ACT_ACK_EVIDENCE_REQUIRED" in {issue.code for issue in res.blockers}
 
 
 def test_dossier_guard_non_blocking_warnings_for_mistakes() -> None:
@@ -81,7 +131,7 @@ def test_dossier_guard_non_blocking_warnings_for_mistakes() -> None:
         seed_domain="slot88.cfd",
         selected_codes=["EVID_BASIC", "KLASTER_10", "PAY_BANK", "ACT_TICKET"],
         found_at=stale_time,
-        abuse_tickets=[{"ref_id": "TCK-88"}],
+        abuse_tickets=[{"ticket_id": "reg1", "jalur": "Abuse registrar", "ref_id": "TCK-88"}],
         screenshot_slots=set(),
         investigation={"cluster": {"total_domains": 3, "has_two_independent_classes": False}},
         conflicting_dossier={"submission_id": "SUB-000001"},
@@ -89,13 +139,16 @@ def test_dossier_guard_non_blocking_warnings_for_mistakes() -> None:
         cooldown_remaining_s=125,
         now_utc=now,
     )
-    assert res.ok is True
-    warn_codes = {w.code for w in res.warnings}
+    assert res.ok is False
+    blocker_codes = {b.code for b in res.blockers}
     assert {
         "MISSING_MAIN_SCREENSHOT",
         "MISSING_DEPOSIT_EVIDENCE",
-        "MISSING_ABUSE_SCREENSHOT",
         "CLUSTER_REQUIREMENT_UNMET",
+    }.issubset(blocker_codes)
+    assert "ACT_TICKET_EVIDENCE_REQUIRED" in blocker_codes
+    warn_codes = {w.code for w in res.warnings}
+    assert {
         "STALE_FOUND_AT",
         "DUPLICATE_CLUSTER_OR_SEED",
         "NETRA_NOT_CONFIRMED",

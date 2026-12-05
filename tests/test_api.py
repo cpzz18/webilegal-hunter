@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import threading
 import time
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from judol_hunter.ai_judge import MultiProviderAIJudge
 from judol_hunter.app import create_app
@@ -14,6 +17,12 @@ from judol_hunter.canonical import normalize_url
 from judol_hunter.config import AIProviderConfig, Config
 from judol_hunter.csv_sink import ReadyFileSink
 from judol_hunter.repository import CandidateSeed, Repository, VerificationRecord
+
+
+def _sample_evidence_image() -> str:
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), (30, 80, 120)).save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 def test_personal_scraper_results_csv_export_sheets_and_pop_undo(tmp_path: Path) -> None:
@@ -564,6 +573,7 @@ def test_hackathon_303_dossier_endpoints_quota_and_revision_flow(tmp_path: Path,
                 "rdap": {"registrar": "Namecheap", "abuse_email": "abuse@namecheap.com"},
                 "cluster": {"cluster_key": "fav:999", "total_domains": 4, "signal_classes": ["konten", "sertifikat"], "has_two_independent_classes": True, "members": []},
                 "cluster_claim": ["mirror-demo99.cfd"],
+                "payment_candidates": [{"metode": "Bank", "detail": "contoh"}],
                 "ai_summary": {"ai_used": ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"], "summary_id": "Portal slot Indonesia aktif.", "payment_notes": []},
                 "suggested_claims": ["EVID_BASIC", "KLASTER_SIG2", "KLASTER_3"],
                 "category_claim": "judol",
@@ -584,7 +594,11 @@ def test_hackathon_303_dossier_endpoints_quota_and_revision_flow(tmp_path: Path,
                     "seed_domain": "demo-slot99.cfd",
                     "category_claim": "judol",
                     "selected_codes": ["EVID_BASIC", "KLASTER_SIG2", "KLASTER_3", "ACT_TICKET"],
-                    "abuse_tickets": [{"jalur": "Abuse registrar", "tujuan": "abuse@namecheap.com", "ref_id": "TCK-901", "status": "Terkirim"}],
+                    "abuse_tickets": [{"ticket_id": "reg1", "jalur": "Abuse registrar", "tujuan": "abuse@namecheap.com", "ref_id": "TCK-901", "status": "Terkirim"}],
+                    "screenshots_b64": {
+                        "main__proof": _sample_evidence_image(),
+                        "abuse_ticket_reg1__proof": _sample_evidence_image(),
+                    },
                     "investigation": inv,
                 },
             ).json()["data"]
@@ -615,6 +629,7 @@ def test_hackathon_303_dossier_endpoints_quota_and_revision_flow(tmp_path: Path,
                     "seed_domain": "demo-slot99.cfd",
                     "category_claim": "judol",
                     "selected_codes": ["EVID_BASIC", "KLASTER_SIG2", "KLASTER_3", "PAY_BANK", "ACT_ACK"],
+                    "abuse_tickets": [{"ticket_id": "reg1", "jalur": "Abuse registrar", "tujuan": "abuse@namecheap.com", "ref_id": "TCK-901", "status": "Dibalas"}],
                 },
             ).json()["data"]
             assert rev2["revision"] == 2
@@ -627,7 +642,7 @@ def test_hackathon_303_dossier_endpoints_quota_and_revision_flow(tmp_path: Path,
                 json={
                     "seed_domain": "baru-tanpa-tiket.cfd",
                     "category_claim": "judol",
-                    "selected_codes": ["EVID_BASIC", "ACT_TICKET"],
+                    "selected_codes": ["ACT_TICKET"],
                 },
             )
             assert bad_ref.status_code == 400
@@ -644,6 +659,63 @@ def test_hackathon_303_dossier_endpoints_quota_and_revision_flow(tmp_path: Path,
             )
             assert dropped_claim.status_code == 400
             assert "versi sebelumnya" in dropped_claim.json()["detail"]
+
+            multirail_tickets = [
+                {"ticket_id": "reg-a", "jalur": "Abuse registrar", "tujuan": "abuse@registrar.example", "ref_id": "REG-1", "status": "Terkirim"},
+                {"ticket_id": "host-a", "jalur": "Abuse hosting", "tujuan": "abuse@hosting.example", "ref_id": "HOST-1", "status": "Dibalas"},
+            ]
+            one_channel = client.post(
+                "/api/dossier/build",
+                json={
+                    "seed_domain": "same-channel.cfd",
+                    "selected_codes": ["ACT_MULTIRAIL"],
+                    "abuse_tickets": [
+                        multirail_tickets[0],
+                        {**multirail_tickets[1], "jalur": "Registrar abuse", "ticket_id": "reg-b"},
+                    ],
+                    "screenshots_b64": {
+                        "abuse_ticket_reg-a__sent": _sample_evidence_image(),
+                        "abuse_ticket_reg-b__sent": _sample_evidence_image(),
+                    },
+                },
+            )
+            assert one_channel.status_code == 400
+            assert "dua jalur berbeda" in one_channel.json()["detail"]
+
+            multirail = client.post(
+                "/api/dossier/build",
+                json={
+                    "seed_domain": "multi-rail.cfd",
+                    "selected_codes": ["ACT_MULTIRAIL"],
+                    "abuse_tickets": multirail_tickets,
+                    "screenshots_b64": {
+                        "abuse_ticket_reg-a__sent": _sample_evidence_image(),
+                        "abuse_ticket_host-a__reply": _sample_evidence_image(),
+                    },
+                },
+            )
+            assert multirail.status_code == 200
+            multi_id = multirail.json()["data"]["submission_id"]
+            multi_claims = client.get(f"/api/dossier/{multi_id}/claims.json").json()
+            assert multi_claims["found_at"] == ""
+            assert multi_claims["ai_used"] == ["Tidak tercatat"]
+            assert multi_claims["generated_at"]
+
+            multi_revision = client.post(
+                "/api/dossier/build",
+                json={
+                    "submission_id": multi_id,
+                    "seed_domain": "multi-rail.cfd",
+                    "selected_codes": ["ACT_MULTIRAIL"],
+                    "abuse_tickets": [{**multirail_tickets[0], "status": "Dibalas"}],
+                },
+            )
+            assert multi_revision.status_code == 200
+            multi_rows = client.get("/api/dossiers").json()["data"]["items"]
+            revised_multi = next(row for row in multi_rows if row["submission_id"] == multi_id)
+            assert len(revised_multi["abuse_tickets"]) == 2
+            assert revised_multi["abuse_tickets"][0]["status"] == "Dibalas"
+            assert revised_multi["abuse_tickets"][1]["ticket_id"] == "host-a"
 
             quota_resp = client.get("/api/dossiers/quota").json()["data"]
             assert "env_guard" in quota_resp

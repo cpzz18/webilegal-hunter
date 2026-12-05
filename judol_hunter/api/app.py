@@ -6,7 +6,7 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -72,10 +72,12 @@ class InvestigateRequest(BaseModel):
 
 
 class AbuseTicketInput(BaseModel):
-    jalur: str = Field(default="Abuse registrar", max_length=60)
+    ticket_id: str = Field(default="", max_length=64)
+    jalur: str = Field(default="", max_length=80)
     tujuan: str = Field(default="", max_length=120)
     ref_id: str = Field(default="", max_length=120)
-    status: str = Field(default="Terkirim", max_length=60)
+    status: Literal["Terkirim", "Dibalas", "Ditindaklanjuti", "Selesai"] = "Terkirim"
+    outcome: Literal["", "ad_action", "nxdomain", "block"] = ""
 
 
 class DossierBuildRequest(BaseModel):
@@ -84,8 +86,8 @@ class DossierBuildRequest(BaseModel):
     category_claim: str = Field(default="judol", max_length=32)
     selected_codes: list[str] = Field(min_length=1, max_length=40)
     cluster_claim: list[str] | None = None
-    abuse_tickets: list[AbuseTicketInput] | None = None
-    screenshots_b64: dict[str, str] = Field(default_factory=dict)
+    abuse_tickets: list[AbuseTicketInput] | None = Field(default=None, max_length=20)
+    screenshots_b64: dict[str, str] = Field(default_factory=dict, max_length=20)
     investigation: dict[str, Any] = Field(default_factory=dict)
     summary_override: str = Field(default="", max_length=2500)
     non_claimed_notes: str = Field(default="", max_length=1200)
@@ -378,17 +380,41 @@ def create_app(
         else:
             sub_id = await asyncio.to_thread(db_repo.next_submission_id)
             revision = 1
-            inv = payload.investigation or {"seed_domain": payload.seed_domain, "found_at": ""}
+            inv = payload.investigation or {"seed_domain": payload.seed_domain}
             prev_ev = {}
 
         if not inv.get("seed_domain"):
             inv = {**inv, "seed_domain": payload.seed_domain}
-        if not inv.get("found_at"):
-            from judol_hunter.services.investigator import wib_now_iso
-            inv = {**inv, "found_at": wib_now_iso()}
-
-        tickets = [t.model_dump() for t in payload.abuse_tickets] if payload.abuse_tickets is not None else None
-        eff_tickets = tickets if tickets is not None else list(prev_ev.get("abuse_tickets") or [])
+        incoming_tickets = [t.model_dump() for t in payload.abuse_tickets] if payload.abuse_tickets is not None else None
+        previous_tickets = list(prev_ev.get("abuse_tickets") or [])
+        tickets = incoming_tickets
+        if incoming_tickets is not None and existing is not None:
+            incoming_by_ref = {
+                str(t.get("ref_id") or "").strip(): t
+                for t in incoming_tickets
+                if str(t.get("ref_id") or "").strip()
+            }
+            incoming_by_id = {
+                str(t.get("ticket_id") or "").strip(): t
+                for t in incoming_tickets
+                if str(t.get("ticket_id") or "").strip()
+            }
+            preserved = []
+            consumed_ids: set[int] = set()
+            for old_index, old_ticket in enumerate(previous_tickets, start=1):
+                old_ref = str(old_ticket.get("ref_id") or "").strip()
+                old_id = str(old_ticket.get("ticket_id") or f"legacy_{old_index}").strip()
+                replacement = incoming_by_id.get(old_id) if old_id else None
+                if replacement is None and old_ref:
+                    replacement = incoming_by_ref.get(old_ref)
+                if replacement is None:
+                    preserved.append(old_ticket)
+                    continue
+                preserved.append(replacement)
+                consumed_ids.add(id(replacement))
+            preserved.extend(t for t in incoming_tickets if id(t) not in consumed_ids)
+            tickets = preserved
+        eff_tickets = tickets if tickets is not None else previous_tickets
         eff_slots = set((prev_ev.get("screenshot_files") or {}).keys()) | {
             k for k, v in (payload.screenshots_b64 or {}).items() if str(v or "").strip()
         }
@@ -496,6 +522,12 @@ def create_app(
                 ],
                 "screenshot_slots": sorted((r["evidence_state"].get("screenshot_files") or {}).keys()),
                 "abuse_tickets": list(r["evidence_state"].get("abuse_tickets") or []),
+                "summary_override": str(r["evidence_state"].get("summary_override") or ""),
+                "non_claimed_notes": str(r["evidence_state"].get("non_claimed_notes") or ""),
+                "cluster_total_domains": int((r["investigation"].get("cluster") or {}).get("total_domains") or 0),
+                "has_two_signal_classes": bool((r["investigation"].get("cluster") or {}).get("has_two_independent_classes")),
+                "mirror_count": len(r["investigation"].get("mirror_links") or []),
+                "has_payment_evidence": bool(r["investigation"].get("payment_candidates") or []),
                 "claims_url": f"/api/dossier/{r['submission_id']}/claims.json",
                 "pdf_url": f"/api/dossier/{r['submission_id']}/dossier.pdf",
             }

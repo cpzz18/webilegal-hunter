@@ -8,12 +8,13 @@ import io
 import json
 from pathlib import Path
 
+import pytest
 from PIL import Image
 from pypdf import PdfReader
 
 from judol_hunter.config import Config
 from judol_hunter.services.ai_judge import MultiProviderAIJudge
-from judol_hunter.services.dossier_builder import MAX_PDF_BYTES, DossierBuilder
+from judol_hunter.services.dossier_builder import MAX_PDF_BYTES, DossierBuilder, _decode_image_payload
 from judol_hunter.services.investigator import DomainInvestigator
 from judol_hunter.storage.repository import Repository
 
@@ -197,3 +198,60 @@ def test_dossier_builder_produces_text_layer_pdf_with_exact_evidence_pages(tmp_p
         revision=2,
     )
     assert set(pkg_v2["evidence_state"]["screenshot_files"].keys()) == {"main", "deposit"}
+
+
+def test_dossier_builder_keeps_provenance_unknown_and_appends_screenshots(tmp_path: Path) -> None:
+    cfg = Config(
+        db_path=tmp_path / "provenance.db",
+        ready_csv_path=tmp_path / "ready.csv",
+        ready_txt_path=tmp_path / "ready.txt",
+        dossier_dir=tmp_path / "dossiers",
+    )
+    builder = DossierBuilder(cfg)
+    pkg = builder.build_package(
+        submission_id="SUB-000124",
+        investigation={"seed_domain": "evidence-example.cfd", "ai_summary": {}},
+        selected_codes=["EVID_BASIC"],
+        category_claim="judol",
+        screenshots_b64={
+            "main__first": _sample_png_b64(),
+            "main__second": _sample_png_b64(),
+        },
+    )
+
+    claims = json.loads(Path(pkg["claims_path"]).read_text(encoding="utf-8"))
+    assert claims["found_at"] == ""
+    assert claims["generated_at"]
+    assert claims["ai_used"] == ["Tidak tercatat"]
+    assert set(pkg["evidence_state"]["screenshot_files"]) == {"main__first", "main__second"}
+    pdf_text = "\n".join(page.extract_text() or "" for page in PdfReader(pkg["pdf_path"]).pages)
+    assert "Tidak tercatat" in pdf_text
+    assert "Waktu observasi tidak tercatat" in pdf_text
+    assert "Screenshot Utama 1" in pdf_text
+    assert "Screenshot Utama 2" in pdf_text
+
+    revised = builder.build_package(
+        submission_id="SUB-000124",
+        investigation={"seed_domain": "evidence-example.cfd"},
+        selected_codes=["EVID_BASIC"],
+        category_claim="judol",
+        existing_evidence=pkg["evidence_state"],
+        screenshots_b64={"main__third": _sample_png_b64()},
+        revision=2,
+    )
+    assert set(revised["evidence_state"]["screenshot_files"]) == {
+        "main__first",
+        "main__second",
+        "main__third",
+    }
+
+
+def test_dossier_builder_rejects_invalid_image_payload() -> None:
+    with pytest.raises(ValueError, match="Base64/data URL"):
+        _decode_image_payload("data:image/png;base64,not-valid-base64")
+
+    gif = io.BytesIO()
+    Image.new("RGB", (4, 4), (30, 80, 120)).save(gif, format="GIF")
+    gif_data = "data:image/gif;base64," + base64.b64encode(gif.getvalue()).decode("ascii")
+    with pytest.raises(ValueError, match="Format bukti"):
+        _decode_image_payload(gif_data)

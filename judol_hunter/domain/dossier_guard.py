@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 from judol_hunter.domain.fingerprint import ITEM_CATALOG, normalize_seed_domain
 
@@ -80,6 +80,41 @@ def _dropped_previous_claims(previous_codes: list[str], selected_codes: list[str
     return dropped
 
 
+def _ticket_has_evidence(ticket: dict[str, Any], screenshot_slots: set[str]) -> bool:
+    ticket_id = str(ticket.get("ticket_id") or "").strip().lower()
+    if ticket_id and any(slot.startswith(f"abuse_ticket_{ticket_id}__") for slot in screenshot_slots):
+        return True
+    if not ticket_id or ticket_id.startswith("legacy_"):
+        return "abuse" in screenshot_slots or any(slot.startswith("abuse__") for slot in screenshot_slots)
+    return False
+
+
+def _active_ticket(ticket: dict[str, Any]) -> bool:
+    return (
+        bool(str(ticket.get("jalur") or "").strip())
+        and bool(str(ticket.get("ref_id") or "").strip())
+        and str(ticket.get("status") or "Terkirim").strip().casefold() != "selesai"
+    )
+
+
+def _route_key(route: str) -> str:
+    normalized = " ".join(route.casefold().replace("/", " ").replace("-", " ").split())
+    tokens = set(normalized.split())
+    if "komdigi" in normalized or "trustpositif" in normalized:
+        return "regulator"
+    if "registrar" in normalized or "domain" in normalized:
+        return "registrar"
+    if "hosting" in normalized or "host" in normalized:
+        return "hosting"
+    if any(token in normalized for token in ("cdn", "waf", "cloudflare")):
+        return "cdn"
+    if any(token in normalized for token in ("payment", "gateway")) or "pg" in tokens:
+        return "payment"
+    if any(token in normalized for token in ("ads", "iklan", "platform", "store")):
+        return "platform"
+    return normalized
+
+
 def evaluate_dossier_guard(
     *,
     seed_domain: str,
@@ -121,16 +156,18 @@ def evaluate_dossier_guard(
             )
         )
 
-    tickets = abuse_tickets or []
-    has_ref_id = any(str(t.get("ref_id") or "").strip() for t in tickets if isinstance(t, dict))
+    tickets = [t for t in (abuse_tickets or []) if isinstance(t, dict)]
     act_codes = [c for c in valid_selected if c.startswith("ACT_")]
-    if act_codes and not has_ref_id:
+    referenced_tickets = [
+        t for t in tickets
+        if str(t.get("jalur") or "").strip() and str(t.get("ref_id") or "").strip()
+    ]
+    if act_codes and not referenced_tickets:
         blockers.append(
             GuardIssue(
                 code="ACT_MISSING_REF_ID",
                 severity="blocker",
-                message=f"Item {', '.join(act_codes)} butuh nomor tiket/aduan (ref_id) asli.",
-                action_hint="focus_ref_id",
+                message=f"Item {', '.join(act_codes)} butuh jalur dan nomor tiket/aduan (ref_id) asli.",
             )
         )
 
@@ -158,56 +195,137 @@ def evaluate_dossier_guard(
                 )
             )
 
-    # --- Non-blocking reminders (0 extra clicks required) ---
     shots = {str(s).strip().lower() for s in (screenshot_slots or []) if str(s).strip()}
     inv = investigation or {}
     cluster = inv.get("cluster") or {}
     selected_set = set(valid_selected)
 
-    if "EVID_BASIC" in selected_set and "main" not in shots:
-        warnings.append(
+    has_main = "main" in shots or any(slot.startswith("main__") for slot in shots)
+    if "EVID_BASIC" in selected_set and not has_main:
+        blockers.append(
             GuardIssue(
                 code="MISSING_MAIN_SCREENSHOT",
-                severity="warning",
-                message="Screenshot Utama (bar URL + jam OS) belum dipilih untuk EVID_BASIC.",
+                severity="blocker",
+                message="EVID_BASIC membutuhkan screenshot utama yang menampilkan URL dan waktu.",
+            )
+        )
+    if "EVID_BASIC" in selected_set and not str(found_at or "").strip():
+        blockers.append(
+            GuardIssue(
+                code="MISSING_OBSERVATION_TIME",
+                severity="blocker",
+                message="EVID_BASIC membutuhkan waktu observasi yang tercatat; jalankan Investigasi terlebih dahulu.",
             )
         )
 
     pay_selected = [c for c in valid_selected if c.startswith("PAY_")]
-    if pay_selected and "deposit" not in shots and not (inv.get("payment_candidates") or []):
-        warnings.append(
+    has_deposit = "deposit" in shots or any(slot.startswith("deposit__") for slot in shots)
+    if pay_selected and not has_deposit and not (inv.get("payment_candidates") or []):
+        blockers.append(
             GuardIssue(
                 code="MISSING_DEPOSIT_EVIDENCE",
-                severity="warning",
+                severity="blocker",
                 message=f"{', '.join(pay_selected)} dicentang tanpa Screenshot Deposit atau ekstraksi rekening otomatis.",
-            )
-        )
-
-    if act_codes and "abuse" not in shots:
-        warnings.append(
-            GuardIssue(
-                code="MISSING_ABUSE_SCREENSHOT",
-                severity="warning",
-                message="Screenshot konfirmasi tiket abuse belum dilampirkan untuk klaim ACT_*.",
             )
         )
 
     total_doms = int(cluster.get("total_domains") or 0)
     two_cls = bool(cluster.get("has_two_independent_classes"))
-    if ("KLASTER_SIG2" in selected_set or "KLASTER_3" in selected_set) and inv and not two_cls:
-        warnings.append(
+    if ("KLASTER_SIG2" in selected_set or "KLASTER_3" in selected_set) and not two_cls:
+        blockers.append(
             GuardIssue(
                 code="CLUSTER_REQUIREMENT_UNMET",
-                severity="warning",
+                severity="blocker",
                 message="Klaster belum mencapai >=2 kelas sinyal independen untuk KLASTER_SIG2/KLASTER_3.",
             )
         )
-    if "KLASTER_10" in selected_set and inv and total_doms < 10:
-        warnings.append(
+    if "KLASTER_3" in selected_set and total_doms < 3:
+        blockers.append(
             GuardIssue(
                 code="CLUSTER_REQUIREMENT_UNMET",
-                severity="warning",
+                severity="blocker",
+                message=f"KLASTER_3 membutuhkan minimal 3 domain terverifikasi; saat ini {total_doms}.",
+            )
+        )
+    if "KLASTER_10" in selected_set and total_doms < 10:
+        blockers.append(
+            GuardIssue(
+                code="CLUSTER_REQUIREMENT_UNMET",
+                severity="blocker",
                 message=f"KLASTER_10 dicentang, tetapi klaster saat ini baru {total_doms} domain.",
+            )
+        )
+
+    def ticket_for(
+        *,
+        route_match: Callable[[str], bool] | None = None,
+        status_match: Callable[[str], bool] | None = None,
+        outcome: str = "",
+    ) -> list[dict[str, Any]]:
+        return [
+            t for t in referenced_tickets
+            if _ticket_has_evidence(t, shots)
+            and (route_match is None or route_match(str(t.get("jalur") or "")))
+            and (status_match is None or status_match(str(t.get("status") or "Terkirim")))
+            and (not outcome or str(t.get("outcome") or "") == outcome)
+        ]
+
+    action_requirements = (
+        ("ACT_TICKET", ticket_for(), "ACT_TICKET membutuhkan tiket abuse beserta bukti pengiriman yang tertaut."),
+        ("ACT_ADUAN", ticket_for(route_match=lambda route: "komdigi" in route.casefold() or "trustpositif" in route.casefold()), "ACT_ADUAN membutuhkan tiket Komdigi/TrustPositif dan bukti pengiriman."),
+        ("ACT_ACK", ticket_for(status_match=lambda status: status.casefold() == "dibalas"), "ACT_ACK membutuhkan tiket berstatus Dibalas dan bukti balasan resmi."),
+        ("ACT_AD", ticket_for(status_match=lambda status: status.casefold() in {"ditindaklanjuti", "selesai"}, outcome="ad_action"), "ACT_AD membutuhkan status tindak lanjut dan bukti bahwa iklan/app/payment gateway ditindak."),
+        ("ACT_NXDOMAIN", ticket_for(status_match=lambda status: status.casefold() in {"ditindaklanjuti", "selesai"}, outcome="nxdomain"), "ACT_NXDOMAIN membutuhkan status tindak lanjut dan bukti NXDOMAIN atau 5xx permanen."),
+        ("ACT_BLOCK", ticket_for(status_match=lambda status: status.casefold() in {"ditindaklanjuti", "selesai"}, outcome="block"), "ACT_BLOCK membutuhkan status tindak lanjut dan bukti blokir dari jejaring Indonesia."),
+    )
+    for code, matching_tickets, message in action_requirements:
+        if code in act_codes and not matching_tickets:
+            blockers.append(GuardIssue(code=f"{code}_EVIDENCE_REQUIRED", severity="blocker", message=message))
+
+    if "ACT_MULTIRAIL" in act_codes:
+        active_with_proof = [t for t in referenced_tickets if _active_ticket(t) and _ticket_has_evidence(t, shots)]
+        routes = {_route_key(str(t.get("jalur") or "")) for t in active_with_proof}
+        if len(routes) < 2:
+            blockers.append(
+                GuardIssue(
+                    code="ACT_MULTIRAIL_EVIDENCE_REQUIRED",
+                    severity="blocker",
+                    message="ACT_MULTIRAIL membutuhkan minimal dua jalur berbeda yang masih aktif, masing-masing dengan ref_id dan bukti.",
+                )
+            )
+
+    if "ACT_FULL" in act_codes:
+        takedowns = ticket_for(
+            status_match=lambda status: status.casefold() in {"ditindaklanjuti", "selesai"},
+            outcome="ad_action",
+        )
+        has_payment = bool(inv.get("payment_candidates")) or any(c.startswith("PAY_") for c in valid_selected)
+        if total_doms < 10 or not has_payment or len(takedowns) < 2:
+            blockers.append(
+                GuardIssue(
+                    code="ACT_FULL_EVIDENCE_REQUIRED",
+                    severity="blocker",
+                    message="ACT_FULL membutuhkan klaster >=10 domain, jalur pembayaran, dan minimal dua takedown terverifikasi.",
+                )
+            )
+
+    mirrors = inv.get("mirror_links") or []
+    if "LINK_ALT" in selected_set and len(mirrors) < 2:
+        blockers.append(
+            GuardIssue(
+                code="LINK_ALT_EVIDENCE_REQUIRED",
+                severity="blocker",
+                message="LINK_ALT membutuhkan minimal dua mirror/link alternatif yang terdeteksi.",
+            )
+        )
+
+    # --- Non-blocking reminders ---
+    if not str(found_at or "").strip():
+        warnings.append(
+            GuardIssue(
+                code="OBSERVATION_TIME_NOT_RECORDED",
+                severity="warning",
+                message="Waktu observasi tidak tercatat; dossier akan menandainya sebagai tidak diketahui.",
             )
         )
 

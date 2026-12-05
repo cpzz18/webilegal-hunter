@@ -84,14 +84,15 @@ Cek koneksi Netra sebelum mulai:
 
 ### B. Alur Pembuatan Dossier di Dashboard (`http://127.0.0.1:8080`)
 1. Di panel bawah **Cluster & Dossier Builder (Hackathon 303)**, klik **Scan klaster**, pilih klaster dengan `>= 2` kelas sinyal, lalu klik **Investigasi**.
-2. Tinjau draf otomatis. Tool akan memeriksa DNS `A`/`NS`, RDAP registrar dan email abuse, `crt.sh` SAN, `favicon mmh3`, tracker/ad network, probe read-only (`/.env`, `/.git/config`, log, `.js.map`), `/deposit`, serta memanggil Netra DeepSeek untuk menyusun ringkasan.
+2. Tinjau draf otomatis. Tool akan memeriksa DNS `A`/`NS`, RDAP registrar dan email abuse, `crt.sh` SAN, `favicon mmh3`, tracker/ad network, probe read-only (`/.env`, `/.git/config`, log, `.js.map`), `/deposit`, serta menggunakan AI jika tersedia untuk menyusun ringkasan. Provider AI yang tidak tercatat tidak akan diklaim sebagai pemakaian.
 3. Tambahkan bukti dari `mbr3` dan `mbr4`:
-   - Upload **Screenshot Utama**, **Screenshot Deposit**, **Screenshot Link Alternatif**, dan **Screenshot Tiket Abuse**.
-   - Isi **Jalur**, **Tujuan**, dan **Nomor Tiket (`ref_id`)** pada form Abuse.
-4. Periksa checklist `item_code` satu per satu dan hapus centang item yang buktinya belum terlihat jelas di halaman PDF. Pantau badge **Estimasi: X/20 poin**.
+   - Upload satu atau beberapa gambar **Screenshot Utama**, **Screenshot Deposit**, dan **Screenshot Link Alternatif** sesuai bukti yang benar-benar ditemukan.
+   - Tambahkan satu entri untuk setiap tiket/jalur abuse: **Jalur**, **Tujuan**, **Nomor Tiket (`ref_id`)**, **Status**, dan hasil tindakan jika sudah terverifikasi. Lampirkan bukti pada entri tiket yang tepat.
+   - `ACT_MULTIRAIL` memerlukan minimal dua jalur berbeda yang masih aktif, masing-masing dengan nomor referensi dan bukti. `ACT_ACK` memerlukan status **Dibalas** serta bukti balasan; klaim hasil tindakan memerlukan status dan bukti hasil yang sesuai.
+4. Periksa checklist `item_code` satu per satu; centang hanya klaim yang benar-benar didukung bukti. Saran otomatis bukan verifikasi. Persyaratan bukti wajib akan memblokir pembuatan dossier sampai dilengkapi; pantau badge **Estimasi: X/20 poin** dan pesan pre-flight.
 5. Klik **Generate claims.json & dossier.pdf**. Semua berkas otomatis tersimpan di `data/dossiers/<submission_id>_<seed_domain>/` (`claims.json`, `dossier.pdf`, dan folder `evidence/`).
 6. Upload `claims.json` dan `dossier.pdf` ke `imphnen.dev`, lalu klik **Tandai sudah submit (Jeda 5m)** di dashboard agar timer mundur berjalan otomatis.
-7. Untuk revisi v2-v5 (tidak memotong jeda 5 menit), pilih `Revisi SUB-XXXXXX` di dropdown **Target penyimpanan**, tambahkan bukti atau centang baru (bukti dan screenshot lama tetap tersimpan), lalu klik **Generate** lagi.
+7. Untuk revisi v2-v5 (tidak memotong jeda 5 menit), pilih `Revisi SUB-XXXXXX` di dropdown **Target penyimpanan**, tambahkan bukti/tiket atau perbarui status (bukti lama tetap tersimpan dan tiket yang sudah tercatat tidak dihapus), lalu klik **Generate** lagi. `found_at` hanya menunjukkan waktu observasi yang tersedia; `generated_at` mencatat waktu dossier dibuat.
 
 ---
 

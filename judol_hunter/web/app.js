@@ -13,6 +13,7 @@ const state = {
   findingsInFlight: false,
   pollTimerId: null,
   itemCatalog: [],
+  claimsChecklistInitialized: false,
   currentInvestigation: null,
   savedDossiers: [],
   envGuard: null,
@@ -732,15 +733,40 @@ function wireEvents() {
     loadQuotaAndCatalog();
   });
 
+  $("btn-add-abuse-ticket").addEventListener("click", () => {
+    addAbuseTicketRow();
+    renderPreflightGuard();
+  });
+  $("abuse-ticket-list").addEventListener("input", (event) => {
+    if (event.target?.dataset?.ticketField === "tujuan") event.target.dataset.autoFilled = "false";
+    renderPreflightGuard();
+  });
+  $("abuse-ticket-list").addEventListener("change", renderPreflightGuard);
+  addAbuseTicketRow({ jalur: "Abuse registrar" });
+
   $("btn-investigate-domain").addEventListener("click", () => {
     const dom = $("dossier-domain-input").value.trim();
     if (dom) runInvestigation(dom);
   });
 
-  $("dossier-domain-input").addEventListener("input", renderPreflightGuard);
-  $("abuse-ref-id").addEventListener("input", renderPreflightGuard);
+  $("dossier-domain-input").addEventListener("input", () => {
+    const currentSeed = state.currentInvestigation?.seed_domain || "";
+    const typedSeed = $("dossier-domain-input").value.trim().toLowerCase();
+    if (currentSeed && typedSeed !== currentSeed.toLowerCase()) {
+      state.currentInvestigation = null;
+      $("dossier-summary-override").value = "";
+      $("dossier-category-select").value = "judol";
+      const autoDestination = $("abuse-ticket-list [data-ticket-field='tujuan'][data-auto-filled='true']");
+      if (autoDestination) autoDestination.value = "";
+      $("dossier-inv-summary").textContent = "Domain berubah. Jalankan Investigasi untuk memperbarui bukti.";
+    }
+    renderPreflightGuard();
+  });
   for (const shotId of ["shot-main", "shot-deposit", "shot-link-alt", "shot-abuse"]) {
-    $(shotId).addEventListener("change", renderPreflightGuard);
+    $(shotId).addEventListener("change", () => {
+      renderFileSelection($(shotId), $(`shot-hint-${shotId.replace("shot-", "")}`));
+      renderPreflightGuard();
+    });
   }
   $("dossier-revision-target").addEventListener("change", () => {
     applySelectedRevisionTarget();
@@ -767,6 +793,234 @@ function readFileAsDataUrl(file) {
     reader.onload = () => resolve(String(reader.result || ""));
     reader.onerror = () => reject(new Error("Gagal membaca file gambar"));
     reader.readAsDataURL(file);
+  });
+}
+
+function makeEvidenceId() {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID().replace(/-/g, "");
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function renderFileSelection(input, hint) {
+  if (!input || !hint) return;
+  const files = Array.from(input.files || []);
+  const savedText = hint.dataset.savedText || "";
+  const selectedText = files.length
+    ? `Dipilih ${files.length}: ${files.map((file) => `${file.name} (${Math.ceil(file.size / 1024)} KB)`).join(", ")}`
+    : "";
+  const message = [savedText, selectedText].filter(Boolean).join(" | ");
+  hint.hidden = !message;
+  hint.textContent = message;
+}
+
+function getAbuseTicketRows() {
+  return Array.from(document.querySelectorAll(".abuse-ticket-card")).map((card) => {
+    const field = (name) => card.querySelector(`[data-ticket-field="${name}"]`)?.value.trim() || "";
+    return {
+      ticket_id: card.dataset.ticketId,
+      jalur: field("jalur"),
+      tujuan: field("tujuan"),
+      ref_id: field("ref_id"),
+      status: field("status") || "Terkirim",
+      outcome: field("outcome"),
+      evidenceFiles: Array.from(card.querySelector('[data-ticket-evidence="true"]')?.files || []),
+    };
+  });
+}
+
+function getAbuseRouteKey(route) {
+  const normalized = route.toLowerCase().replace(/[/-]+/g, " ").trim().replace(/\s+/g, " ");
+  const tokens = normalized.split(" ");
+  if (normalized.includes("komdigi") || normalized.includes("trustpositif")) return "regulator";
+  if (normalized.includes("registrar") || normalized.includes("domain")) return "registrar";
+  if (normalized.includes("hosting") || tokens.includes("host")) return "hosting";
+  if (["cdn", "waf", "cloudflare"].some((part) => normalized.includes(part))) return "cdn";
+  if (["payment", "gateway"].some((part) => normalized.includes(part)) || tokens.includes("pg")) return "payment";
+  if (["ads", "iklan", "platform", "store"].some((part) => normalized.includes(part))) return "platform";
+  return normalized;
+}
+
+function getEvidenceFiles() {
+  const slots = [
+    ["main", "shot-main"],
+    ["deposit", "shot-deposit"],
+    ["link_alt", "shot-link-alt"],
+    ["abuse", "shot-abuse"],
+  ];
+  const uploads = [];
+  for (const [slot, inputId] of slots) {
+    for (const file of Array.from($(inputId)?.files || [])) uploads.push({ slot, file });
+  }
+  for (const ticket of getAbuseTicketRows()) {
+    for (const file of ticket.evidenceFiles) {
+      uploads.push({ slot: `abuse_ticket_${ticket.ticket_id}`, file });
+    }
+  }
+  return uploads;
+}
+
+function getEvidenceFileErrors() {
+  const uploads = getEvidenceFiles();
+  if (getAbuseTicketRows().length > 20) return ["Maksimal 20 tiket abuse/aduan per dossier."];
+  const supported = new Set(["image/png", "image/jpeg", "image/webp"]);
+  const maxFileBytes = 8 * 1024 * 1024;
+  const maxTotalBytes = 20 * 1024 * 1024;
+  if (uploads.length > 20) return ["Maksimal 20 file bukti per dossier."];
+  if (uploads.some(({ file }) => !supported.has(file.type))) {
+    return ["Format bukti harus PNG, JPEG, atau WebP."];
+  }
+  if (uploads.some(({ file }) => file.size > maxFileBytes)) {
+    return ["Ukuran setiap gambar bukti maksimal 8 MB."];
+  }
+  if (uploads.reduce((sum, { file }) => sum + file.size, 0) > maxTotalBytes) {
+    return ["Total gambar bukti yang baru dipilih maksimal 20 MB."];
+  }
+  return [];
+}
+
+function addAbuseTicketRow(ticket = {}, savedSlots = [], preserveExisting = false) {
+  const box = $("abuse-ticket-list");
+  if (!box) return;
+  const ticketId = String(ticket.ticket_id || makeEvidenceId()).replace(/[^a-zA-Z0-9_-]/g, "") || makeEvidenceId();
+  const card = document.createElement("div");
+  card.className = "abuse-ticket-card";
+  card.dataset.ticketId = ticketId;
+
+  const addField = (labelText, fieldName, value, placeholder = "") => {
+    const wrap = document.createElement("div");
+    const label = document.createElement("label");
+    label.className = "field-label";
+    label.textContent = labelText;
+    const input = document.createElement("input");
+    input.type = "text";
+    input.dataset.ticketField = fieldName;
+    input.value = String(value || "");
+    input.placeholder = placeholder;
+    label.htmlFor = `ticket-${ticketId}-${fieldName}`;
+    input.id = label.htmlFor;
+    wrap.append(label, input);
+    card.appendChild(wrap);
+  };
+
+  addField("Jalur abuse", "jalur", ticket.jalur || "", "Contoh: Abuse registrar / Abuse hosting");
+  addField("Tujuan (email / portal)", "tujuan", ticket.tujuan || "", "abuse@provider.example");
+  addField("Nomor tiket / aduan", "ref_id", ticket.ref_id || "", "Nomor asli dari provider");
+
+  const statusWrap = document.createElement("div");
+  const statusLabel = document.createElement("label");
+  statusLabel.className = "field-label";
+  statusLabel.textContent = "Status terakhir";
+  statusLabel.htmlFor = `ticket-${ticketId}-status`;
+  const status = document.createElement("select");
+  status.id = statusLabel.htmlFor;
+  status.dataset.ticketField = "status";
+  const statuses = ["Terkirim", "Dibalas", "Ditindaklanjuti", "Selesai"];
+  const currentStatus = String(ticket.status || "Terkirim");
+  if (!statuses.includes(currentStatus)) statuses.unshift(currentStatus);
+  for (const value of statuses) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = value;
+    option.selected = value === currentStatus;
+    status.appendChild(option);
+  }
+  statusWrap.append(statusLabel, status);
+  card.appendChild(statusWrap);
+
+  const outcomeWrap = document.createElement("div");
+  const outcomeLabel = document.createElement("label");
+  outcomeLabel.className = "field-label";
+  outcomeLabel.textContent = "Hasil tindakan (jika terverifikasi)";
+  outcomeLabel.htmlFor = `ticket-${ticketId}-outcome`;
+  const outcome = document.createElement("select");
+  outcome.id = outcomeLabel.htmlFor;
+  outcome.dataset.ticketField = "outcome";
+  const outcomes = [
+    ["", "Belum ada tindakan terverifikasi"],
+    ["ad_action", "Iklan dicabut / app dihapus / PG disuspend"],
+    ["nxdomain", "Domain NXDOMAIN / 5xx permanen setelah tindakan"],
+    ["block", "Blokir terverifikasi dari jejaring Indonesia"],
+  ];
+  for (const [value, text] of outcomes) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = text;
+    option.selected = value === String(ticket.outcome || "");
+    outcome.appendChild(option);
+  }
+  outcomeWrap.append(outcomeLabel, outcome);
+  card.appendChild(outcomeWrap);
+
+  const evidenceWrap = document.createElement("div");
+  evidenceWrap.className = "ticket-evidence";
+  const evidenceLabel = document.createElement("label");
+  evidenceLabel.className = "field-label";
+  evidenceLabel.textContent = "Bukti untuk tiket ini (boleh pilih beberapa gambar)";
+  const evidenceInput = document.createElement("input");
+  evidenceInput.type = "file";
+  evidenceInput.accept = "image/png,image/jpeg,image/webp";
+  evidenceInput.multiple = true;
+  evidenceInput.dataset.ticketEvidence = "true";
+  evidenceInput.dataset.ticketId = ticketId;
+  evidenceLabel.htmlFor = `ticket-${ticketId}-evidence`;
+  evidenceInput.id = evidenceLabel.htmlFor;
+  const preview = document.createElement("div");
+  preview.className = "ticket-evidence-preview";
+  const existingCount = savedSlots.filter((slot) => slot.startsWith(`abuse_ticket_${ticketId}__`)).length;
+  if (existingCount) {
+    const saved = document.createElement("span");
+    saved.textContent = `${existingCount} bukti tersimpan dan akan terbawa ke revisi`;
+    preview.appendChild(saved);
+  }
+  evidenceInput.addEventListener("change", () => {
+    for (const child of Array.from(preview.querySelectorAll("img"))) {
+      URL.revokeObjectURL(child.src);
+      child.remove();
+    }
+    const files = Array.from(evidenceInput.files || []);
+    for (const file of files) {
+      const img = document.createElement("img");
+      img.alt = file.name;
+      img.src = URL.createObjectURL(file);
+      preview.appendChild(img);
+    }
+    const details = document.createElement("span");
+    details.textContent = files.length
+      ? files.map((file) => `${file.name} (${Math.ceil(file.size / 1024)} KB)`).join(", ")
+      : "";
+    preview.appendChild(details);
+    renderPreflightGuard();
+  });
+  evidenceWrap.append(evidenceLabel, evidenceInput, preview);
+  card.appendChild(evidenceWrap);
+
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "btn-subtle btn-xs";
+  remove.textContent = preserveExisting ? "Bukti lama dipertahankan" : "Hapus jalur";
+  remove.disabled = preserveExisting;
+  remove.title = preserveExisting ? "Tiket lama dipertahankan pada revisi." : "";
+  remove.addEventListener("click", () => {
+    for (const img of Array.from(card.querySelectorAll("img"))) URL.revokeObjectURL(img.src);
+    card.remove();
+    if (!box.children.length) addAbuseTicketRow();
+    renderPreflightGuard();
+  });
+  card.appendChild(remove);
+  box.appendChild(card);
+}
+
+function renderAbuseTicketRows(tickets = [], savedSlots = [], preserveExisting = false) {
+  const box = $("abuse-ticket-list");
+  if (!box) return;
+  for (const img of Array.from(box.querySelectorAll("img"))) URL.revokeObjectURL(img.src);
+  box.textContent = "";
+  if (!tickets.length) {
+    addAbuseTicketRow({ jalur: "Abuse registrar" }, savedSlots);
+    return;
+  }
+  tickets.forEach((ticket, index) => {
+    addAbuseTicketRow({ ...ticket, ticket_id: ticket.ticket_id || `legacy_${index + 1}` }, savedSlots, preserveExisting);
   });
 }
 
@@ -803,32 +1057,42 @@ function updateSavedScreenshotHints(revEntry) {
   for (const [slot, hintId] of hintMap) {
     const el = $(hintId);
     if (!el) continue;
-    if (revEntry && slots.has(slot)) {
-      el.hidden = false;
-      el.textContent = `Tersimpan dari v${revEntry.revision} (otomatis terbawa)`;
-    } else {
-      el.hidden = true;
-      el.textContent = "";
-    }
+    const count = Array.from(slots).filter((key) => key === slot || key.startsWith(`${slot}__`)).length;
+    el.dataset.savedText = count ? `${count} bukti tersimpan dari v${revEntry.revision} (otomatis terbawa)` : "";
+    renderFileSelection($(`shot-${slot === "link_alt" ? "link-alt" : slot}`), el);
   }
 }
 
 function applySelectedRevisionTarget() {
   const rev = getSelectedRevisionEntry();
+  state.currentInvestigation = null;
+  for (const inputId of ["shot-main", "shot-deposit", "shot-link-alt", "shot-abuse"]) {
+    $(inputId).value = "";
+  }
   updateSavedScreenshotHints(rev);
-  if (!rev) return;
+  if (!rev) {
+    state.currentInvestigation = null;
+    $("dossier-domain-input").value = "";
+    $("dossier-inv-summary").textContent = "Masukkan seed domain dan jalankan Investigasi untuk membuat dossier baru.";
+    $("dossier-category-select").value = "judol";
+    $("dossier-summary-override").value = "";
+    $("dossier-non-claimed").value = "";
+    renderAbuseTicketRows([]);
+    for (const chk of document.querySelectorAll('#dossier-claims-checklist input[type="checkbox"]')) chk.checked = false;
+    updatePointsEstimate();
+    return;
+  }
   if (rev.seed_domain) $("dossier-domain-input").value = rev.seed_domain;
   if (rev.category_claim) $("dossier-category-select").value = rev.category_claim;
+  $("dossier-summary-override").value = rev.summary_override || "";
+  $("dossier-non-claimed").value = rev.non_claimed_notes || "";
+  $("dossier-inv-summary").textContent =
+    `Revisi ${rev.submission_id} | observasi: ${rev.found_at || "tidak tercatat"} | bukti lama dipertahankan.`;
   const oldCodes = new Set(rev.claims_codes || []);
   for (const chk of document.querySelectorAll('#dossier-claims-checklist input[type="checkbox"]')) {
-    if (oldCodes.has(chk.value)) chk.checked = true;
+    chk.checked = oldCodes.has(chk.value);
   }
-  const firstTicket = (rev.abuse_tickets || []).find((t) => String(t?.ref_id || "").trim());
-  if (firstTicket && !$("abuse-ref-id").value.trim()) {
-    $("abuse-ref-id").value = String(firstTicket.ref_id || "");
-    if (firstTicket.jalur) $("abuse-jalur").value = String(firstTicket.jalur);
-    if (firstTicket.tujuan) $("abuse-tujuan").value = String(firstTicket.tujuan);
-  }
+  renderAbuseTicketRows(rev.abuse_tickets || [], rev.screenshot_slots || [], true);
   updatePointsEstimate();
 }
 
@@ -872,10 +1136,25 @@ function renderPreflightGuard() {
   const actCodes = checkedCodes.filter((c) => c.startsWith("ACT_"));
   const rev = getSelectedRevisionEntry();
   const revSlots = new Set(rev?.screenshot_slots || []);
-  const hasShot = (slot, inputId) => Boolean($(inputId)?.files?.length) || revSlots.has(slot);
-  const hasTicketRef =
-    Boolean($("abuse-ref-id").value.trim()) ||
-    Boolean((rev?.abuse_tickets || []).some((t) => String(t?.ref_id || "").trim()));
+  const hasShot = (slot, inputId) =>
+    Boolean($(inputId)?.files?.length) ||
+    Array.from(revSlots).some((key) => key === slot || key.startsWith(`${slot}__`));
+  const tickets = getAbuseTicketRows();
+  const hasTicketEvidence = (ticket) => {
+    const root = `abuse_ticket_${ticket.ticket_id}__`;
+    return (
+      ticket.evidenceFiles.length > 0 ||
+      Array.from(revSlots).some((key) => key.startsWith(root)) ||
+      (ticket.ticket_id.startsWith("legacy_") && (revSlots.has("abuse") || Array.from(revSlots).some((key) => key.startsWith("abuse__"))))
+    );
+  };
+  const referencedTickets = tickets.filter((ticket) => ticket.jalur && ticket.ref_id);
+  const ticketHasOutcome = (outcome) =>
+    referencedTickets.some((ticket) =>
+      ticket.outcome === outcome &&
+      ["ditindaklanjuti", "selesai"].includes(ticket.status.toLowerCase()) &&
+      hasTicketEvidence(ticket)
+    );
 
   const blockers = [];
   const warnings = [];
@@ -886,12 +1165,54 @@ function renderPreflightGuard() {
   if (!checkedCodes.length) {
     blockers.push({ text: "Pilih minimal 1 item_code pada checklist Lampiran A." });
   }
-  if (actCodes.length && !hasTicketRef) {
-    blockers.push({
-      text: `Klaim ${actCodes.join(", ")} membutuhkan nomor tiket / aduan (ref_id) asli.`,
-      actionLabel: "Isi ref_id",
-      onAction: () => $("abuse-ref-id").focus(),
-    });
+  for (const message of getEvidenceFileErrors()) blockers.push({ text: message });
+  if (actCodes.length && !referencedTickets.length) {
+    blockers.push({ text: `Klaim ${actCodes.join(", ")} membutuhkan jalur dan nomor tiket/aduan asli.` });
+  }
+  if (actCodes.includes("ACT_TICKET") && !referencedTickets.some(hasTicketEvidence)) {
+    blockers.push({ text: "ACT_TICKET membutuhkan bukti pengiriman yang terhubung ke tiket." });
+  }
+  if (actCodes.includes("ACT_ADUAN") && !referencedTickets.some((ticket) =>
+    /komdigi|trustpositif/i.test(ticket.jalur) && hasTicketEvidence(ticket)
+  )) {
+    blockers.push({ text: "ACT_ADUAN membutuhkan tiket Komdigi/TrustPositif dan bukti pengirimannya." });
+  }
+  if (actCodes.includes("ACT_ACK") && !referencedTickets.some((ticket) =>
+    ticket.status.toLowerCase() === "dibalas" && hasTicketEvidence(ticket)
+  )) {
+    blockers.push({ text: "ACT_ACK membutuhkan status Dibalas dan bukti balasan resmi pada tiket." });
+  }
+  if (actCodes.includes("ACT_AD") && !ticketHasOutcome("ad_action")) {
+    blockers.push({ text: "ACT_AD membutuhkan tindakan iklan/app/payment yang terverifikasi dan bukti terkait." });
+  }
+  if (actCodes.includes("ACT_NXDOMAIN") && !ticketHasOutcome("nxdomain")) {
+    blockers.push({ text: "ACT_NXDOMAIN membutuhkan bukti NXDOMAIN atau 5xx permanen setelah tindakan." });
+  }
+  if (actCodes.includes("ACT_BLOCK") && !ticketHasOutcome("block")) {
+    blockers.push({ text: "ACT_BLOCK membutuhkan bukti blokir dari jejaring Indonesia." });
+  }
+  if (actCodes.includes("ACT_MULTIRAIL")) {
+    const activeRoutes = new Set(
+      referencedTickets
+        .filter((ticket) => ticket.status.toLowerCase() !== "selesai" && hasTicketEvidence(ticket))
+        .map((ticket) => getAbuseRouteKey(ticket.jalur))
+    );
+    if (activeRoutes.size < 2) {
+      blockers.push({ text: "ACT_MULTIRAIL membutuhkan minimal dua jalur berbeda yang masih aktif, masing-masing dengan ref_id dan bukti." });
+    }
+  }
+  if (actCodes.includes("ACT_FULL")) {
+    const clusterCount = Number(state.currentInvestigation?.cluster?.total_domains || rev?.cluster_total_domains || 0);
+    const takedowns = referencedTickets.filter((ticket) =>
+      ticket.outcome === "ad_action" &&
+      ["ditindaklanjuti", "selesai"].includes(ticket.status.toLowerCase()) &&
+      hasTicketEvidence(ticket)
+    ).length;
+    const hasPayment = Boolean(state.currentInvestigation?.payment_candidates?.length || rev?.has_payment_evidence) ||
+      checkedCodes.some((code) => code.startsWith("PAY_"));
+    if (clusterCount < 10 || !hasPayment || takedowns < 2) {
+      blockers.push({ text: "ACT_FULL membutuhkan klaster >=10 domain, bukti jalur pembayaran, dan minimal dua takedown terverifikasi." });
+    }
   }
   if (rev) {
     if (rev.submitted_at && rev.revision + 1 > 6) {
@@ -919,28 +1240,33 @@ function renderPreflightGuard() {
     }
   }
 
-  // Non-blocking reminders (warnings only, 0 extra clicks)
   if (selectedSet.has("EVID_BASIC") && !hasShot("main", "shot-main")) {
-    warnings.push({ text: "Screenshot Utama (bar URL + jam OS) belum dipilih untuk EVID_BASIC." });
+    blockers.push({ text: "EVID_BASIC membutuhkan screenshot utama yang menampilkan URL dan waktu." });
+  }
+  const foundAt = state.currentInvestigation?.found_at || rev?.found_at || "";
+  if (selectedSet.has("EVID_BASIC") && !foundAt) {
+    blockers.push({ text: "EVID_BASIC membutuhkan waktu observasi yang tercatat; jalankan Investigasi terlebih dahulu." });
   }
   const payCodes = checkedCodes.filter((c) => c.startsWith("PAY_"));
-  const hasAutoPay = Boolean(state.currentInvestigation?.payment_candidates?.length);
+  const hasAutoPay = Boolean(state.currentInvestigation?.payment_candidates?.length || rev?.has_payment_evidence);
   if (payCodes.length && !hasShot("deposit", "shot-deposit") && !hasAutoPay) {
-    warnings.push({ text: `${payCodes.join(", ")} dicentang tanpa Screenshot Deposit atau ekstraksi rekening otomatis.` });
-  }
-  if (actCodes.length && !hasShot("abuse", "shot-abuse")) {
-    warnings.push({ text: "Screenshot konfirmasi tiket abuse belum dilampirkan untuk klaim ACT_*." });
+    blockers.push({ text: `${payCodes.join(", ")} membutuhkan Screenshot Deposit atau ekstraksi rekening otomatis.` });
   }
   const cls = state.currentInvestigation?.cluster;
-  if (cls) {
-    if ((selectedSet.has("KLASTER_SIG2") || selectedSet.has("KLASTER_3")) && !cls.has_two_independent_classes) {
-      warnings.push({ text: "Klaster belum memiliki >=2 kelas sinyal independen untuk KLASTER_SIG2/KLASTER_3." });
-    }
-    if (selectedSet.has("KLASTER_10") && Number(cls.total_domains || 0) < 10) {
-      warnings.push({ text: `KLASTER_10 dicentang, tetapi klaster baru ${cls.total_domains || 0} domain.` });
-    }
+  const clusterCount = Number(cls?.total_domains || rev?.cluster_total_domains || 0);
+  if ((selectedSet.has("KLASTER_SIG2") || selectedSet.has("KLASTER_3")) && !cls?.has_two_independent_classes && !rev?.has_two_signal_classes) {
+    blockers.push({ text: "KLASTER_SIG2/KLASTER_3 membutuhkan minimal dua kelas sinyal independen." });
   }
-  const foundAt = state.currentInvestigation?.found_at;
+  if (selectedSet.has("KLASTER_3") && clusterCount < 3) {
+    blockers.push({ text: `KLASTER_3 membutuhkan minimal 3 domain terverifikasi; saat ini ${clusterCount}.` });
+  }
+  if (selectedSet.has("KLASTER_10") && clusterCount < 10) {
+    blockers.push({ text: `KLASTER_10 membutuhkan minimal 10 domain terverifikasi; saat ini ${clusterCount}.` });
+  }
+  const mirrorCount = state.currentInvestigation?.mirror_links?.length || rev?.mirror_count || 0;
+  if (selectedSet.has("LINK_ALT") && mirrorCount < 2) {
+    blockers.push({ text: `LINK_ALT membutuhkan minimal dua mirror/link alternatif terdeteksi; saat ini ${mirrorCount}.` });
+  }
   if (foundAt) {
     const dtMs = Date.parse(foundAt);
     if (!Number.isNaN(dtMs)) {
@@ -956,6 +1282,8 @@ function renderPreflightGuard() {
         });
       }
     }
+  } else {
+    warnings.push({ text: "Waktu observasi tidak tercatat; dossier akan menandainya sebagai tidak diketahui." });
   }
   if (!rev && seedRaw) {
     const cleanSeed = seedRaw.replace(/^https?:\/\//, "").replace(/^www\./, "").split("/")[0];
@@ -1020,8 +1348,11 @@ function renderPreflightGuard() {
   appendRow({ text: "Pre-flight siap: syarat utama Lampiran C & skema klaim terpenuhi." }, "is-ok", "[SIAP]");
 }
 
-function renderClaimsChecklist(suggestedCodes = []) {
+function renderClaimsChecklist(suggestedCodes = [], preserveCurrent = false) {
   const box = $("dossier-claims-checklist");
+  const previous = preserveCurrent && state.claimsChecklistInitialized
+    ? new Set(Array.from(box.querySelectorAll('input[type="checkbox"]:checked')).map((el) => el.value))
+    : null;
   box.textContent = "";
   const suggested = new Set(suggestedCodes);
   for (const item of state.itemCatalog) {
@@ -1031,7 +1362,7 @@ function renderClaimsChecklist(suggestedCodes = []) {
     const chk = document.createElement("input");
     chk.type = "checkbox";
     chk.value = item.code;
-    chk.checked = suggested.has(item.code);
+    chk.checked = previous ? previous.has(item.code) : suggested.has(item.code);
     chk.addEventListener("change", updatePointsEstimate);
     const txt = document.createElement("span");
     txt.textContent = `${item.code} (${item.points}p · ${item.verif_class})`;
@@ -1039,6 +1370,7 @@ function renderClaimsChecklist(suggestedCodes = []) {
     lbl.appendChild(txt);
     box.appendChild(lbl);
   }
+  state.claimsChecklistInitialized = true;
   updatePointsEstimate();
 }
 
@@ -1092,8 +1424,10 @@ async function runInvestigation(domain) {
     $("dossier-category-select").value = inv.category_claim || "judol";
     const aiText = inv.ai_summary?.summary_id || "";
     if (aiText) $("dossier-summary-override").value = aiText;
-    if (inv.rdap?.abuse_email && !$("abuse-tujuan").value.trim()) {
-      $("abuse-tujuan").value = inv.rdap.abuse_email;
+    const firstDestination = $("abuse-ticket-list [data-ticket-field='tujuan']");
+    if (inv.rdap?.abuse_email && firstDestination && (!firstDestination.value.trim() || firstDestination.dataset.autoFilled === "true")) {
+      firstDestination.value = inv.rdap.abuse_email;
+      firstDestination.dataset.autoFilled = "true";
     }
     const cls = inv.cluster || {};
     $("dossier-inv-summary").textContent =
@@ -1126,28 +1460,12 @@ async function buildDossierPackage() {
   $("dossier-build-status").textContent = "Menyusun dossier.pdf (text layer) & claims.json...";
   try {
     const shots = {};
-    const slotInputs = [
-      ["main", "shot-main"],
-      ["deposit", "shot-deposit"],
-      ["link_alt", "shot-link-alt"],
-      ["abuse", "shot-abuse"],
-    ];
-    for (const [slot, inputId] of slotInputs) {
-      const f = $(inputId).files?.[0];
-      if (f) shots[slot] = await readFileAsDataUrl(f);
+    for (const { slot, file } of getEvidenceFiles()) {
+      shots[`${slot}__${makeEvidenceId()}`] = await readFileAsDataUrl(file);
     }
-
-    const refId = $("abuse-ref-id").value.trim();
-    const abuseTickets = refId
-      ? [
-          {
-            jalur: $("abuse-jalur").value.trim() || "Abuse registrar",
-            tujuan: $("abuse-tujuan").value.trim() || "-",
-            ref_id: refId,
-            status: "Terkirim",
-          },
-        ]
-      : null;
+    const abuseTickets = getAbuseTicketRows()
+      .filter((ticket) => ticket.ref_id || ticket.tujuan || ticket.evidenceFiles.length || ticket.outcome)
+      .map(({ evidenceFiles, ...ticket }) => ticket);
 
     const payload = {
       submission_id: $("dossier-revision-target").value || "",
@@ -1218,7 +1536,7 @@ async function loadQuotaAndCatalog() {
     state.itemCatalog = data.item_catalog || [];
     state.envGuard = data.env_guard || null;
     renderEnvBanner();
-    renderClaimsChecklist(state.currentInvestigation?.suggested_claims || ["EVID_BASIC", "EVID_ACTIVE"]);
+    renderClaimsChecklist(state.currentInvestigation?.suggested_claims || ["EVID_BASIC", "EVID_ACTIVE"], true);
     updateQuotaUI(data.quota);
   } catch (_) {}
 }

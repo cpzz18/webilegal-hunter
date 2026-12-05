@@ -210,45 +210,40 @@
               </div>
             </div>
 
-            <div class="field-label" style="margin-top:10px">Checklist item_code terverifikasi (Lampiran A)</div>
+            <div class="field-label" style="margin-top:10px">Checklist item_code (Lampiran A)</div>
+            <div class="submeta">Saran otomatis perlu diperiksa. Centang klaim hanya jika bukti pendukungnya tersedia; checklist bukan verifikasi otomatis.</div>
             <div id="dossier-claims-checklist" class="claims-checklist"></div>
 
             <div class="dossier-form-grid" style="margin-top:10px">
               <div>
                 <label for="shot-main" class="field-label">Screenshot Utama (URL + jam OS)</label>
-                <input id="shot-main" type="file" accept="image/png,image/jpeg,image/webp" />
+                <input id="shot-main" type="file" accept="image/png,image/jpeg,image/webp" multiple />
                 <div class="shot-saved-hint" id="shot-hint-main" hidden></div>
               </div>
               <div>
                 <label for="shot-deposit" class="field-label">Screenshot Deposit / Rekening</label>
-                <input id="shot-deposit" type="file" accept="image/png,image/jpeg,image/webp" />
+                <input id="shot-deposit" type="file" accept="image/png,image/jpeg,image/webp" multiple />
                 <div class="shot-saved-hint" id="shot-hint-deposit" hidden></div>
               </div>
               <div>
                 <label for="shot-link-alt" class="field-label">Screenshot Link Alternatif</label>
-                <input id="shot-link-alt" type="file" accept="image/png,image/jpeg,image/webp" />
+                <input id="shot-link-alt" type="file" accept="image/png,image/jpeg,image/webp" multiple />
                 <div class="shot-saved-hint" id="shot-hint-link-alt" hidden></div>
               </div>
               <div>
-                <label for="shot-abuse" class="field-label">Screenshot Tiket Abuse / Aduan</label>
-                <input id="shot-abuse" type="file" accept="image/png,image/jpeg,image/webp" />
+                <label for="shot-abuse" class="field-label">Bukti Abuse Tambahan (opsional)</label>
+                <input id="shot-abuse" type="file" accept="image/png,image/jpeg,image/webp" multiple />
                 <div class="shot-saved-hint" id="shot-hint-abuse" hidden></div>
               </div>
             </div>
+            <div class="submeta" style="margin-top:4px">Bukti gambar: PNG, JPEG, atau WebP · maksimal 8 MB per file, 20 file, dan 20 MB unggahan baru per dossier.</div>
 
+            <div class="sec-head" style="margin-top:10px">
+              <span class="field-label">Tiket Abuse / Aduan</span>
+              <button id="btn-add-abuse-ticket" class="btn-subtle btn-xs" type="button">Tambah jalur</button>
+            </div>
+            <div id="abuse-ticket-list" class="abuse-ticket-list"></div>
             <div class="dossier-form-grid" style="margin-top:10px">
-              <div>
-                <label for="abuse-jalur" class="field-label">Jalur abuse (opsional)</label>
-                <input id="abuse-jalur" type="text" value="Abuse registrar" />
-              </div>
-              <div>
-                <label for="abuse-tujuan" class="field-label">Tujuan (email / portal)</label>
-                <input id="abuse-tujuan" type="text" placeholder="abuse@registrar.com" />
-              </div>
-              <div>
-                <label for="abuse-ref-id" class="field-label">Nomor tiket / aduan (ref_id)</label>
-                <input id="abuse-ref-id" type="text" placeholder="HS-2291-XYZ" />
-              </div>
               <div>
                 <label for="dossier-non-claimed" class="field-label">Yang tidak diklaim</label>
                 <input id="dossier-non-claimed" type="text" placeholder="Eksploitasi sistem; isi DB tidak diakses" />
