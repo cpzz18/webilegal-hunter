@@ -15,6 +15,10 @@ const state = {
   itemCatalog: [],
   claimsChecklistInitialized: false,
   currentInvestigation: null,
+  revisionLoadToken: 0,
+  revisionLoadingId: "",
+  revisionLoadError: "",
+  revisionClaimsToApply: null,
   activeImportedCluster: null,
   savedDossiers: [],
   envGuard: null,
@@ -814,7 +818,7 @@ function wireEvents() {
     });
   }
   $("dossier-revision-target").addEventListener("change", () => {
-    applySelectedRevisionTarget();
+    void applySelectedRevisionTarget();
     renderPreflightGuard();
   });
 
@@ -1108,15 +1112,20 @@ function updateSavedScreenshotHints(revEntry) {
   }
 }
 
-function applySelectedRevisionTarget() {
+async function applySelectedRevisionTarget() {
   const rev = getSelectedRevisionEntry();
+  const token = ++state.revisionLoadToken;
   state.currentInvestigation = null;
+  state.revisionLoadError = "";
+  state.revisionClaimsToApply = null;
+  state.revisionLoadingId = rev?.submission_id || "";
   for (const inputId of ["shot-main", "shot-deposit", "shot-link-alt", "shot-abuse"]) {
     $(inputId).value = "";
   }
   updateSavedScreenshotHints(rev);
   if (!rev) {
-    state.currentInvestigation = null;
+    state.revisionLoadingId = "";
+    state.revisionClaimsToApply = null;
     $("dossier-domain-input").value = "";
     $("dossier-inv-summary").textContent = "Masukkan seed domain dan jalankan Investigasi untuk membuat dossier baru.";
     $("dossier-category-select").value = "judol";
@@ -1127,18 +1136,46 @@ function applySelectedRevisionTarget() {
     updatePointsEstimate();
     return;
   }
-  if (rev.seed_domain) $("dossier-domain-input").value = rev.seed_domain;
-  if (rev.category_claim) $("dossier-category-select").value = rev.category_claim;
+
+  $("dossier-domain-input").value = rev.seed_domain || "";
+  $("dossier-category-select").value = rev.category_claim || "judol";
   $("dossier-summary-override").value = rev.summary_override || "";
   $("dossier-non-claimed").value = rev.non_claimed_notes || "";
-  $("dossier-inv-summary").textContent =
-    `Revisi ${rev.submission_id} | observasi: ${rev.found_at || "tidak tercatat"} | bukti lama dipertahankan.`;
-  const oldCodes = new Set(rev.claims_codes || []);
-  for (const chk of document.querySelectorAll('#dossier-claims-checklist input[type="checkbox"]')) {
-    chk.checked = oldCodes.has(chk.value);
-  }
+  $("dossier-inv-summary").textContent = `Memuat data tersimpan untuk revisi ${rev.submission_id}...`;
   renderAbuseTicketRows(rev.abuse_tickets || [], rev.screenshot_slots || [], true);
   updatePointsEstimate();
+  try {
+    const details = await api(`/api/dossier/${encodeURIComponent(rev.submission_id)}/revision`);
+    if (token !== state.revisionLoadToken || $("dossier-revision-target").value !== rev.submission_id) return;
+    Object.assign(rev, details);
+    state.currentInvestigation = details.investigation || null;
+    $("dossier-domain-input").value = details.seed_domain || rev.seed_domain || "";
+    $("dossier-category-select").value = details.category_claim || rev.category_claim || "judol";
+    $("dossier-summary-override").value = details.summary_override || "";
+    $("dossier-non-claimed").value = details.non_claimed_notes || "";
+    $("dossier-inv-summary").textContent =
+      `Revisi ${rev.submission_id} | observasi: ${details.found_at || "tidak tercatat"} | investigasi lama dipulihkan; bukti tersimpan tetap dibawa.`;
+    const oldCodes = new Set(details.claims_codes || []);
+    const claimInputs = document.querySelectorAll('#dossier-claims-checklist input[type="checkbox"]');
+    if (claimInputs.length) {
+      for (const chk of claimInputs) chk.checked = oldCodes.has(chk.value);
+      state.revisionClaimsToApply = null;
+    } else {
+      state.revisionClaimsToApply = oldCodes;
+    }
+    renderAbuseTicketRows(details.abuse_tickets || [], details.screenshot_slots || [], true);
+    updateSavedScreenshotHints(details);
+    updatePointsEstimate();
+  } catch (err) {
+    if (token !== state.revisionLoadToken) return;
+    state.revisionLoadError = err.message || "Gagal memuat data revisi.";
+    $("dossier-inv-summary").textContent = `Gagal memuat revisi ${rev.submission_id}: ${state.revisionLoadError}`;
+  } finally {
+    if (token === state.revisionLoadToken) {
+      state.revisionLoadingId = "";
+      renderPreflightGuard();
+    }
+  }
 }
 
 function renderEnvBanner() {
@@ -1205,6 +1242,13 @@ function renderPreflightGuard() {
   const blockers = [];
   const warnings = [];
 
+  if (rev && (state.revisionLoadingId === rev.submission_id || !state.currentInvestigation)) {
+    blockers.push({
+      text: state.revisionLoadError
+        ? `Data revisi belum termuat (${state.revisionLoadError}); pilih ulang revisi atau jalankan Investigasi manual.`
+        : "Sedang memulihkan data revisi tersimpan; tunggu sampai selesai sebelum build.",
+    });
+  }
   if ($("investigation-test-mode").checked || state.currentInvestigation?.persist_db === false) {
     blockers.push({ text: "Hasil Mode Uji bersifat read-only dan tidak dapat disimpan sebagai dossier." });
   }
@@ -1361,7 +1405,7 @@ function renderPreflightGuard() {
         actionLabel: `Pindah ke Revisi ${conflict.submission_id}`,
         onAction: () => {
           $("dossier-revision-target").value = conflict.submission_id;
-          applySelectedRevisionTarget();
+          void applySelectedRevisionTarget();
           renderPreflightGuard();
         },
       });
@@ -1415,6 +1459,8 @@ function renderClaimsChecklist(suggestedCodes = [], preserveCurrent = false) {
   const previous = preserveCurrent && state.claimsChecklistInitialized
     ? new Set(Array.from(box.querySelectorAll('input[type="checkbox"]:checked')).map((el) => el.value))
     : null;
+  const revisionCodes = state.revisionClaimsToApply;
+  state.revisionClaimsToApply = null;
   box.textContent = "";
   const suggested = new Set(suggestedCodes);
   for (const item of state.itemCatalog) {
@@ -1424,7 +1470,11 @@ function renderClaimsChecklist(suggestedCodes = [], preserveCurrent = false) {
     const chk = document.createElement("input");
     chk.type = "checkbox";
     chk.value = item.code;
-    chk.checked = previous ? previous.has(item.code) : suggested.has(item.code);
+    chk.checked = revisionCodes
+      ? revisionCodes.has(item.code)
+      : previous
+        ? previous.has(item.code)
+        : suggested.has(item.code);
     chk.addEventListener("change", updatePointsEstimate);
     const txt = document.createElement("span");
     txt.textContent = `${item.code} (${item.points}p · ${item.verif_class})`;
@@ -1522,10 +1572,13 @@ function setClusterStatus(message, tone = "") {
 }
 
 async function runInvestigation(domain, { clusterKey = "", newSubmission = false } = {}) {
+  state.revisionLoadToken += 1;
+  state.revisionLoadingId = "";
+  state.revisionLoadError = "";
   const revisionTarget = $("dossier-revision-target");
   if (newSubmission && revisionTarget.value) {
     revisionTarget.value = "";
-    applySelectedRevisionTarget();
+    void applySelectedRevisionTarget();
     $("dossier-domain-input").value = domain;
   }
   $("btn-investigate-domain").disabled = true;
@@ -1751,9 +1804,12 @@ async function loadSavedDossiers() {
       row.appendChild(actions);
       box.appendChild(row);
     }
-    if (prevVal) sel.value = prevVal;
-    updateSavedScreenshotHints(getSelectedRevisionEntry());
-    renderPreflightGuard();
+    const selectedId = items.some((d) => d.submission_id === sel.value) ? sel.value : prevVal;
+    if (selectedId && items.some((d) => d.submission_id === selectedId)) sel.value = selectedId;
+    const selected = getSelectedRevisionEntry();
+    updateSavedScreenshotHints(selected);
+    if (selected) await applySelectedRevisionTarget();
+    else renderPreflightGuard();
   } catch (_) {}
 }
 

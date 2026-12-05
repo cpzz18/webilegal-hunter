@@ -565,7 +565,10 @@ def test_hackathon_303_dossier_endpoints_quota_and_revision_flow(tmp_path: Path,
     try:
         app = create_app(cfg, repo=repo, sink=sink)
 
+        investigate_calls = []
+
         async def fake_investigate(domain: str, *, persist_db: bool = True, cluster_key_hint: str = ""):
+            investigate_calls.append(domain)
             return {
                 "seed_domain": "demo-slot99.cfd",
                 "target_url": "https://demo-slot99.cfd/",
@@ -611,6 +614,17 @@ def test_hackathon_303_dossier_endpoints_quota_and_revision_flow(tmp_path: Path,
             sub_id = built["submission_id"]
             assert built["revision"] == 1
             assert built["capped_points"] == 9
+            assert len(investigate_calls) == 1
+
+            revision_data = client.get(f"/api/dossier/{sub_id}/revision")
+            assert revision_data.status_code == 200
+            revision_data = revision_data.json()["data"]
+            assert revision_data["investigation"]["seed_domain"] == "demo-slot99.cfd"
+            assert "deep_probes" not in revision_data["investigation"]
+            assert {"EVID_BASIC", "KLASTER_SIG2", "KLASTER_3", "ACT_TICKET"}.issubset(
+                set(revision_data["claims_codes"])
+            )
+            assert revision_data["abuse_tickets"][0]["ref_id"] == "TCK-901"
 
             claims_dl = client.get(f"/api/dossier/{sub_id}/claims.json")
             assert claims_dl.status_code == 200
@@ -642,6 +656,13 @@ def test_hackathon_303_dossier_endpoints_quota_and_revision_flow(tmp_path: Path,
             assert rev2["revision"] == 2
             assert rev2["capped_points"] == 14
             assert rev2["guard"]["ok"] is True
+            assert len(investigate_calls) == 1  # Revisi memakai investigasi tersimpan, tanpa investigasi ulang.
+            revised_detail = client.get(f"/api/dossier/{sub_id}/revision").json()["data"]
+            assert revised_detail["investigation"]["found_at"] == revision_data["investigation"]["found_at"]
+            assert {"EVID_BASIC", "KLASTER_SIG2", "KLASTER_3", "PAY_BANK", "ACT_ACK"}.issubset(
+                set(revised_detail["claims_codes"])
+            )
+            assert "ACT_TICKET" not in revised_detail["claims_codes"]  # ACT_ACK adalah milestone lebih tinggi.
 
             # Pre-Flight Guard blocks missing ref_id for ACT_* and dropped claims on revision.
             bad_ref = client.post(

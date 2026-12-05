@@ -603,6 +603,33 @@ def create_app(
         ]
         return _envelope({"items": compact})
 
+    @app.get("/api/dossier/{submission_id}/revision")
+    async def get_dossier_revision(submission_id: str) -> dict[str, Any]:
+        row = await asyncio.to_thread(db_repo.get_dossier, submission_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Dossier tidak ditemukan")
+        investigation = dict(row["investigation"])
+        investigation.pop("deep_probes", None)
+        evidence = row["evidence_state"]
+        claims_payload = row["claims_payload"]
+        return _envelope({
+            "submission_id": row["submission_id"],
+            "seed_domain": row["seed_domain"],
+            "category_claim": row["category_claim"],
+            "found_at": row["found_at"],
+            "revision": row["revision"],
+            "investigation": investigation,
+            "claims_codes": [
+                str(claim.get("item_code") or "")
+                for claim in (claims_payload.get("claims") or [])
+                if isinstance(claim, dict)
+            ],
+            "screenshot_slots": sorted((evidence.get("screenshot_files") or {}).keys()),
+            "abuse_tickets": list(evidence.get("abuse_tickets") or []),
+            "summary_override": str(evidence.get("summary_override") or ""),
+            "non_claimed_notes": str(evidence.get("non_claimed_notes") or ""),
+        })
+
     @app.get("/api/dossier/{submission_id}/claims.json")
     async def download_claims_json(submission_id: str) -> FileResponse:
         row = await asyncio.to_thread(db_repo.get_dossier, submission_id)
