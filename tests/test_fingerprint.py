@@ -74,6 +74,7 @@ def test_extract_trackers_payment_and_legal_claims() -> None:
 def test_calculate_cluster_score_enforces_cap_20_highest_milestone_and_gates() -> None:
     assert "EVID_BASIC" in ITEM_CATALOG
     assert "ACT_TICKET" in ITEM_CATALOG
+    assert not any(code.startswith("DEEP_") for code in ITEM_CATALOG)
 
     # Exceeds 20 -> capped to 20; multiple ACT_* -> only highest (ACT_BLOCK=5) counted.
     score = calculate_cluster_score(
@@ -86,7 +87,6 @@ def test_calculate_cluster_score_enforces_cap_20_highest_milestone_and_gates() -
             "PAY_QRIS",
             "PAY_VA",
             "ADS_NETWORK",
-            "DEEP_ENV",
             "ACT_TICKET",
             "ACT_ACK",
             "ACT_BLOCK",
@@ -95,7 +95,7 @@ def test_calculate_cluster_score_enforces_cap_20_highest_milestone_and_gates() -
     )
     assert score.best_milestone == "ACT_BLOCK"
     assert "ACT_TICKET" in score.dropped_codes
-    assert score.raw_points == 31
+    assert score.raw_points == 28
     assert score.capped_points == 20
 
     # Poin 5 without any 1-4 item must not count; JURI without any AUTO must not count.

@@ -765,12 +765,12 @@ def test_netra_shorthand_priority_429_recovery_and_dossier_summary(monkeypatch) 
     monkeypatch.setenv("GEMINI_API_KEY", "gem-key-5678")
     cfg = load_config(env_path=None)
     assert cfg.ai_providers[0].name == "netra:deepseek/deepseek-v4.1-flash:uncensored"
-    assert cfg.ai_providers[0].base_url == "https://api.netra.sh/v1"
+    assert cfg.ai_providers[0].base_url == "https://api.netraruntime.com/v1"
 
     from judol_hunter.services.ai_client import ProviderState, _classify_http_error
 
     st = ProviderState(config=cfg.ai_providers[0])
-    req = httpx.Request("POST", "https://api.netra.sh/v1/chat/completions")
+    req = httpx.Request("POST", "https://api.netraruntime.com/v1/chat/completions")
     resp = httpx.Response(429, headers={"Retry-After": "12"}, json={"error": "RPM limit"}, request=req)
     http_err = httpx.HTTPStatusError("429", request=req, response=resp)
     for _ in range(3):
@@ -786,7 +786,7 @@ def test_netra_shorthand_priority_429_recovery_and_dossier_summary(monkeypatch) 
 
     monkeypatch.setattr(judge, "_send_completion", fake_send)
     res = asyncio.run(judge.summarize_investigation_with_ai({"seed_domain": "contoh88.xyz", "page_title": "CONTOH88"}))
-    assert res["ai_used"] == ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"]
+    assert res["ai_used"] == ["deepseek/deepseek-v4.1-flash:uncensored via api.netraruntime.com"]
     assert res["category_suggestion"] == "judol"
     assert len(res["payment_notes"]) == 1
     asyncio.run(judge.aclose())

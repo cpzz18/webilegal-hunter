@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from judol_hunter.domain.fingerprint import ITEM_CATALOG, normalize_seed_domain
+from judol_hunter.domain.fingerprint import ITEM_CATALOG, calculate_cluster_score, normalize_seed_domain
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,7 +48,7 @@ class GuardResult:
         }
 
 
-def _parse_iso_age_hours(found_at: str, now_utc: datetime | None = None) -> float | None:
+def parse_found_at_age_hours(found_at: str, now_utc: datetime | None = None) -> float | None:
     raw = (found_at or "").strip()
     if not raw:
         return None
@@ -57,9 +57,9 @@ def _parse_iso_age_hours(found_at: str, now_utc: datetime | None = None) -> floa
     except ValueError:
         return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        return None
     ref = now_utc or datetime.now(timezone.utc)
-    return max(0.0, (ref - dt.astimezone(timezone.utc)).total_seconds() / 3600.0)
+    return (ref - dt.astimezone(timezone.utc)).total_seconds() / 3600.0
 
 
 def _dropped_previous_claims(previous_codes: list[str], selected_codes: list[str]) -> list[str]:
@@ -132,7 +132,7 @@ def evaluate_dossier_guard(
     cooldown_remaining_s: int = 0,
     now_utc: datetime | None = None,
 ) -> GuardResult:
-    """Evaluate zero-friction guardrails: only 4 fatal blockers + instant non-blocking reminders."""
+    """Block dossiers that violate submission requirements and surface actionable reminders."""
     blockers: list[GuardIssue] = []
     warnings: list[GuardIssue] = []
 
@@ -153,6 +153,39 @@ def evaluate_dossier_guard(
                 code="NO_CLAIMS_SELECTED",
                 severity="blocker",
                 message="Pilih minimal 1 item_code pada checklist Lampiran A.",
+            )
+        )
+    age_h = parse_found_at_age_hours(found_at, now_utc=now_utc)
+    if not str(found_at or "").strip():
+        blockers.append(
+            GuardIssue(
+                code="MISSING_FOUND_AT",
+                severity="blocker",
+                message="found_at wajib diisi dengan waktu observasi ISO 8601 beserta zona waktu.",
+            )
+        )
+    elif age_h is None:
+        blockers.append(
+            GuardIssue(
+                code="INVALID_FOUND_AT",
+                severity="blocker",
+                message="found_at harus berupa waktu ISO 8601 yang valid dan menyertakan zona waktu.",
+            )
+        )
+    elif age_h < 0:
+        blockers.append(
+            GuardIssue(
+                code="FUTURE_FOUND_AT",
+                severity="blocker",
+                message="found_at tidak boleh berada di masa depan.",
+            )
+        )
+    elif age_h > 24.0:
+        blockers.append(
+            GuardIssue(
+                code="STALE_FOUND_AT",
+                severity="blocker",
+                message=f"found_at berumur {age_h:.1f} jam; batas submit adalah 24 jam.",
             )
         )
 
@@ -209,15 +242,6 @@ def evaluate_dossier_guard(
                 message="EVID_BASIC membutuhkan screenshot utama yang menampilkan URL dan waktu.",
             )
         )
-    if "EVID_BASIC" in selected_set and not str(found_at or "").strip():
-        blockers.append(
-            GuardIssue(
-                code="MISSING_OBSERVATION_TIME",
-                severity="blocker",
-                message="EVID_BASIC membutuhkan waktu observasi yang tercatat; jalankan Investigasi terlebih dahulu.",
-            )
-        )
-
     pay_selected = [c for c in valid_selected if c.startswith("PAY_")]
     has_deposit = "deposit" in shots or any(slot.startswith("deposit__") for slot in shots)
     if pay_selected and not has_deposit and not (inv.get("payment_candidates") or []):
@@ -282,6 +306,15 @@ def evaluate_dossier_guard(
         if code in act_codes and not matching_tickets:
             blockers.append(GuardIssue(code=f"{code}_EVIDENCE_REQUIRED", severity="blocker", message=message))
 
+    if valid_selected and not calculate_cluster_score(valid_selected).valid_codes:
+        blockers.append(
+            GuardIssue(
+                code="NO_SCORABLE_CLAIMS",
+                severity="blocker",
+                message="Klaim terpilih belum memenuhi gerbang skor; tambahkan item AUTO dan bukti dasar yang valid.",
+            )
+        )
+
     if "ACT_MULTIRAIL" in act_codes:
         active_with_proof = [t for t in referenced_tickets if _active_ticket(t) and _ticket_has_evidence(t, shots)]
         routes = {_route_key(str(t.get("jalur") or "")) for t in active_with_proof}
@@ -320,26 +353,7 @@ def evaluate_dossier_guard(
         )
 
     # --- Non-blocking reminders ---
-    if not str(found_at or "").strip():
-        warnings.append(
-            GuardIssue(
-                code="OBSERVATION_TIME_NOT_RECORDED",
-                severity="warning",
-                message="Waktu observasi tidak tercatat; dossier akan menandainya sebagai tidak diketahui.",
-            )
-        )
-
-    age_h = _parse_iso_age_hours(found_at, now_utc=now_utc)
-    if age_h is not None and age_h > 24.0:
-        warnings.append(
-            GuardIssue(
-                code="STALE_FOUND_AT",
-                severity="warning",
-                message=f"Umur found_at ({age_h:.1f} jam) lewat batas 24 jam — disarankan klik Investigasi ulang.",
-                action_hint="reinvestigate",
-            )
-        )
-    elif age_h is not None and age_h >= 18.0:
+    if age_h is not None and 18.0 <= age_h <= 24.0:
         warnings.append(
             GuardIssue(
                 code="FOUND_AT_EXPIRING_SOON",

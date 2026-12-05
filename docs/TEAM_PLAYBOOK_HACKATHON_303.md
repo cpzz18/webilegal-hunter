@@ -17,7 +17,7 @@ Penilaian berfokus pada kualitas dan kelengkapan bukti per klaster operator, jad
 | Batas submission penuh | 60 submission (`x1,0`), setelahnya `x0,5` | Prioritaskan 8 sampai 15 submission yang lengkap ketimbang 60 submission yang dangkal. |
 | Duplikat klaster | Kredit konfirmasi `0,1x` (maks 5 poin) | Jangan kirim domain kedua dari operator atau klaster yang sama sebagai submission baru; gabungkan ke `cluster_claim` di 1 dossier. |
 | Revisi bukti | Maks 5x per submission, tanpa memotong jeda 5 menit | Kirim v1 lebih awal untuk mengunci hak pelapor pertama klaster, lalu tambah bukti pembayaran dan tiket abuse di v2-v5 (bukti lama tidak boleh dihapus saat revisi). |
-| AI Wajib | `deepseek/deepseek-v4.1-flash:uncensored` via `https://api.netra.sh/v1` (batas 30 RPM) | Wajib dipakai dan tercatat di `ai_used` serta bagian Metode dossier. Model luar tanpa jejak Netra berisiko diskualifikasi. |
+| AI Wajib | `deepseek/deepseek-v4.1-flash:uncensored` via `https://api.netraruntime.com/v1` (batas 30 RPM) | Wajib dipakai dan tercatat di `ai_used` serta bagian Metode dossier. Model luar tanpa jejak Netra berisiko diskualifikasi. |
 | Umur temuan (`found_at`) | Maksimal mundur 24 jam dari waktu submit | Domain lama di `data/hunter.db` tetap sah asalkan di-reverify via `Investigasi` supaya `found_at` baru dan terbukti masih aktif. |
 
 ---
@@ -27,7 +27,7 @@ Penilaian berfokus pada kualitas dan kelengkapan bukti per klaster operator, jad
 | Inisial | Peran Utama | Tanggung Jawab Harian |
 | --- | --- | --- |
 | `mbr1` | Ketua, QA, & Submitter Gatekeeper | Memegang satu-satunya akses submit ke portal `imphnen.dev`, menjaga jeda 5 menit, mengaudit ketat Lampiran C sebelum upload, menjalankan `webilegal-hunter` sebagai host utama API Netra, dan memantau backup ke Google Drive tim. |
-| `mbr2` | Tech Hunter & Cluster Operator | Menjalankan Cluster Finder (`Scan klaster`) dan `Investigasi` di `webilegal-hunter` pada stok 8.000+ URL `hunter.db`, memastikan klaster melintasi >= 2 kelas sinyal independen (`favicon mmh3`, Tracker `G-`/`GTM-`/`ca-pub-`, `crt.sh` SAN), serta mengecek expose read-only (`/.env`, `/.git/config`, `laravel.log`, `.js.map`). |
+| `mbr2` | Tech Hunter & Cluster Operator | Menjalankan Cluster Finder (`Scan klaster`) dan `Investigasi` di `webilegal-hunter` pada stok URL `hunter.db`, memastikan klaster melintasi >= 2 kelas sinyal independen (`favicon mmh3`, Tracker `G-`/`GTM-`/`ca-pub-`, `crt.sh` SAN), serta meninjau bukti dari halaman publik. |
 | `mbr3` | Payment & Screenshot Specialist | Membuka situs target di browser asli, masuk halaman `/deposit` (termasuk membuat akun dummy bila perlu) untuk mencatat rekening bank, e-wallet, QRIS/NMID, dan prefix VA, menangkap rantai redirect iklan di tab DevTools -> Network, lalu mengirim screenshot lengkap dengan bar URL dan jam OS. |
 | `mbr4` | Abuse & Impact Tracker | Mengirim laporan resmi ke email abuse registrar, hosting, Cloudflare Abuse, dan Komdigi (`aduankonten.id`) memakai alamat abuse temuan tool. Menyimpan nomor tiket (`ref_id`), screenshot konfirmasi tiket, lalu memantau balasan (`ACT_ACK` +4) dan domain tumbang (`ACT_NXDOMAIN`/`ACT_BLOCK` +5) untuk revisi v2-v5. |
 
@@ -40,7 +40,7 @@ Pembagian shift ini menjaga kondisi tim tetap segar sehingga tidak salah mengeti
 | Jam (WIB) | Yang Aktif | Fokus Tugas |
 | --- | --- | --- |
 | 00:00 - 04:00 *(Sprint Pembukaan)* | `mbr1`, `mbr2`, `mbr3`, `mbr4` | 1. Cek `NETRA_API_KEY` lewat `check-ai`.<br>2. `mbr2` jalankan `Scan klaster` di `hunter.db`, kunci 4 klaster unik terbaik (>=10 domain) di Google Sheet Papan Klaster.<br>3. Kirim v1 untuk Klaster #1-#2 dan `mbr4` kirim laporan abuse awal supaya sempat dibalas dalam 24 jam. |
-| 04:00 - 10:00 *(Shift A)* | `mbr1` + `mbr2` *(istirahat: `mbr3`, `mbr4`)* | `mbr2` ambil screenshot + `/deposit` untuk Klaster #3-#4 dan investigasi `DEEP_*`; `mbr1` rakit 4 klaster penuh (`4 x 20 = 80 poin`) dan submit tiap 5+ menit. |
+| 04:00 - 10:00 *(Shift A)* | `mbr1` + `mbr2` *(istirahat: `mbr3`, `mbr4`)* | `mbr2` ambil screenshot halaman publik + `/deposit` untuk Klaster #3-#4; `mbr1` rakit 4 klaster penuh (`4 x 20 = 80 poin`) dan submit tiap 5+ menit. |
 | 10:00 - 11:00 *(Handover)* | Semua | Sinkronisasi Papan Klaster; cek email balasan tiket abuse dari laporan pagi (`ACT_ACK` +4). |
 | 11:00 - 17:00 *(Shift B)* | `mbr3` + `mbr4` *(istirahat: `mbr1`, `mbr2`)* | Tambah bukti pembayaran `/deposit` (`PAY_*`) pada dossier yang belum lengkap, kirim laporan abuse gelombang #2, serta gali Klaster #5 s.d. #10 (`x0,5` = +10 poin/klaster), dengan draft disimpan di `webilegal-hunter` atau disubmit lewat koordinasi dengan `mbr1`. |
 | 17:00 - 21:00 *(Gelombang Dampak)* | `mbr1`, `mbr2`, `mbr3`, `mbr4` | `mbr4` cek seluruh tiket abuse gelombang 1 dan 2 (balasan resmi `ACT_ACK` atau domain `NXDOMAIN`/`BLOCK`). Lakukan Revisi v2-v5 di `webilegal-hunter` (tanpa memotong jeda 5 menit) untuk menambah skor klaim `ACT_*`. |
@@ -66,7 +66,7 @@ Jalankan bot di 1 mesin utama milik `mbr1` atau `mbr2` supaya kuota 30 RPM Netra
 
 ```env
 # Wajib Hackathon 303
-NETRA_BASE_URL=https://api.netra.sh/v1
+NETRA_BASE_URL=https://api.netraruntime.com/v1
 NETRA_API_KEY=isi_api_key_netra_tim_anda
 NETRA_MODEL=deepseek/deepseek-v4.1-flash:uncensored
 
@@ -84,7 +84,7 @@ Cek koneksi Netra sebelum mulai:
 
 ### B. Alur Pembuatan Dossier di Dashboard (`http://127.0.0.1:8080`)
 1. Di panel bawah **Cluster & Dossier Builder (Hackathon 303)**, klik **Scan klaster**, pilih klaster dengan `>= 2` kelas sinyal, lalu klik **Investigasi**.
-2. Tinjau draf otomatis. Tool akan memeriksa DNS `A`/`NS`, RDAP registrar dan email abuse, `crt.sh` SAN, `favicon mmh3`, tracker/ad network, probe read-only (`/.env`, `/.git/config`, log, `.js.map`), `/deposit`, serta menggunakan AI jika tersedia untuk menyusun ringkasan. Provider AI yang tidak tercatat tidak akan diklaim sebagai pemakaian.
+2. Tinjau draf otomatis. Tool akan memeriksa DNS `A`/`NS`, RDAP registrar dan email abuse, `crt.sh` SAN, `favicon mmh3`, tracker/ad network, serta halaman publik seperti `/deposit` tanpa mengambil berkas konfigurasi atau data privat. AI membantu klasifikasi kandidat dan ringkasan; provider yang tidak tercatat tidak akan diklaim sebagai pemakaian.
 3. Tambahkan bukti dari `mbr3` dan `mbr4`:
    - Upload satu atau beberapa gambar **Screenshot Utama**, **Screenshot Deposit**, dan **Screenshot Link Alternatif** sesuai bukti yang benar-benar ditemukan.
    - Tambahkan satu entri untuk setiap tiket/jalur abuse: **Jalur**, **Tujuan**, **Nomor Tiket (`ref_id`)**, **Status**, dan hasil tindakan jika sudah terverifikasi. Lampirkan bukti pada entri tiket yang tepat.
@@ -136,7 +136,7 @@ Misalkan `mbr2` menemukan klaster `contoh-slot123.xyz` (12 domain yang terhubung
     "hoki123-slot.com"
   ],
   "tools_used": ["webilegal-hunter", "curl_cffi", "DoH", "crt.sh", "urlscan.io"],
-  "ai_used": ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"],
+  "ai_used": ["deepseek/deepseek-v4.1-flash:uncensored via api.netraruntime.com"],
   "contact": "ketua@example.com"
 }
 ```
@@ -211,7 +211,7 @@ Hormat kami,
 - [ ] `seed_domain` huruf kecil, tanpa `www.`, tanpa path, tanpa port (contoh: `contoh-slot123.xyz`).
 - [ ] `found_at` berformat ISO-8601 `+07:00` dan tidak lebih tua dari 24 jam.
 - [ ] Situs baru dicek masih aktif barusan.
-- [ ] `ai_used` berisi `deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh` dan sudah dipakai nyata.
+- [ ] `ai_used` berisi `deepseek/deepseek-v4.1-flash:uncensored via api.netraruntime.com` dan sudah dipakai nyata.
 - [ ] Setiap `item_code` di `claims.json` benar-benar punya bukti pada nomor halaman `evidence_page` di PDF (buka PDF untuk memastikan).
 - [ ] Klaster terbentuk dari >= 2 kelas sinyal independen, tidak ada pengulangan subdomain.
 - [ ] Screenshot menampilkan bar URL dan jam sistem, tanpa edit DOM, tanpa NIK/HP korban.

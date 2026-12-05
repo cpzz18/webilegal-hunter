@@ -1154,7 +1154,7 @@ function renderEnvBanner() {
     notes.push("NETRA_API_KEY belum diisi di .env (wajib aktif saat lomba agar ai_used valid).");
   }
   if (!eg.contact_ready) {
-    notes.push("HUNTER_TEAM_CONTACT di .env masih default (ketua@example.com).");
+    notes.push("HUNTER_TEAM_CONTACT pada konfigurasi server kosong atau default; pastikan .env yang benar dimuat lalu restart server.");
   }
   if (eg.draft_unsubmitted_count > 0) {
     notes.push(`${eg.draft_unsubmitted_count} dossier masih berstatus Draft (jangan lupa tandai submit setelah upload ke portal).`);
@@ -1178,6 +1178,7 @@ function renderPreflightGuard() {
     document.querySelectorAll('#dossier-claims-checklist input[type="checkbox"]:checked')
   ).map((el) => el.value);
   const selectedSet = new Set(checkedCodes);
+  const catalogMap = new Map(state.itemCatalog.map((item) => [item.code, item]));
   const actCodes = checkedCodes.filter((c) => c.startsWith("ACT_"));
   const rev = getSelectedRevisionEntry();
   const revSlots = new Set(rev?.screenshot_slots || []);
@@ -1212,6 +1213,17 @@ function renderPreflightGuard() {
   }
   if (!checkedCodes.length) {
     blockers.push({ text: "Pilih minimal 1 item_code pada checklist Lampiran A." });
+  }
+  const hasAutoClaim = checkedCodes.some((code) => catalogMap.get(code)?.verif_class === "AUTO");
+  const hasBaseClaim = checkedCodes.some((code) => {
+    const points = Number(catalogMap.get(code)?.points || 0);
+    return points >= 1 && points <= 4;
+  });
+  if (checkedCodes.some((code) => catalogMap.get(code)?.verif_class === "JURI") && !hasAutoClaim) {
+    blockers.push({ text: "Klaim kelas JURI memerlukan minimal satu item AUTO." });
+  }
+  if (checkedCodes.some((code) => Number(catalogMap.get(code)?.points || 0) === 5) && !hasBaseClaim) {
+    blockers.push({ text: "Klaim 5 poin memerlukan minimal satu klaim valid bernilai 1–4 poin." });
   }
   for (const message of getEvidenceFileErrors()) blockers.push({ text: message });
   if (actCodes.length && !referencedTickets.length) {
@@ -1292,8 +1304,10 @@ function renderPreflightGuard() {
     blockers.push({ text: "EVID_BASIC membutuhkan screenshot utama yang menampilkan URL dan waktu." });
   }
   const foundAt = state.currentInvestigation?.found_at || rev?.found_at || "";
-  if (selectedSet.has("EVID_BASIC") && !foundAt) {
-    blockers.push({ text: "EVID_BASIC membutuhkan waktu observasi yang tercatat; jalankan Investigasi terlebih dahulu." });
+  if (!foundAt) {
+    blockers.push({ text: "found_at wajib berisi waktu observasi ISO 8601 dengan zona waktu." });
+  } else if (!/(Z|[+-]\d{2}:\d{2})$/i.test(foundAt)) {
+    blockers.push({ text: "found_at harus menyertakan zona waktu, misalnya +07:00." });
   }
   const payCodes = checkedCodes.filter((c) => c.startsWith("PAY_"));
   const hasAutoPay = Boolean(state.currentInvestigation?.payment_candidates?.length || rev?.has_payment_evidence);
@@ -1315,23 +1329,20 @@ function renderPreflightGuard() {
   if (selectedSet.has("LINK_ALT") && mirrorCount < 2) {
     blockers.push({ text: `LINK_ALT membutuhkan minimal dua mirror/link alternatif terdeteksi; saat ini ${mirrorCount}.` });
   }
-  if (foundAt) {
+  if (foundAt && /(Z|[+-]\d{2}:\d{2})$/i.test(foundAt)) {
     const dtMs = Date.parse(foundAt);
-    if (!Number.isNaN(dtMs)) {
-      const ageH = Math.max(0, (Date.now() - dtMs) / 3600000);
-      if (ageH > 24) {
-        warnings.push({
-          text: `Umur found_at (${ageH.toFixed(1)} jam) lewat 24 jam; klik Investigasi ulang agar fresh.`,
-          actionLabel: "Investigasi ulang",
-          onAction: () => {
-            const dom = $("dossier-domain-input").value.trim();
-            if (dom) runInvestigation(dom);
-          },
-        });
+    if (Number.isNaN(dtMs)) {
+      blockers.push({ text: "found_at bukan timestamp ISO 8601 yang valid." });
+    } else {
+      const ageH = (Date.now() - dtMs) / 3600000;
+      if (ageH < 0) {
+        blockers.push({ text: "found_at tidak boleh berada di masa depan." });
+      } else if (ageH > 24) {
+        blockers.push({ text: `found_at berumur ${ageH.toFixed(1)} jam; batas submit adalah 24 jam. Jalankan Investigasi ulang.` });
+      } else if (ageH >= 18) {
+        warnings.push({ text: `found_at akan melewati batas 24 jam dalam ${(24 - ageH).toFixed(1)} jam.` });
       }
     }
-  } else {
-    warnings.push({ text: "Waktu observasi tidak tercatat; dossier akan menandainya sebagai tidak diketahui." });
   }
   if (!rev && seedRaw) {
     const cleanSeed = seedRaw.replace(/^https?:\/\//, "").replace(/^www\./, "").split("/")[0];
@@ -1485,7 +1496,7 @@ function renderClusterList(items) {
         state.activeImportedCluster = c;
         $("dossier-domain-input").value = domain;
         $("investigation-test-mode").checked = false;
-        runInvestigation(domain, { clusterKey: c.cluster_key });
+        runInvestigation(domain, { clusterKey: c.cluster_key, newSubmission: true });
       });
       actions.appendChild(domainSelect);
     } else {
@@ -1494,7 +1505,7 @@ function renderClusterList(items) {
         $("dossier-domain-input").value = c.seed_domain;
         $("investigation-test-mode").checked = false;
         state.activeImportedCluster = null;
-        runInvestigation(c.seed_domain);
+        runInvestigation(c.seed_domain, { newSubmission: true });
       });
     }
     actions.appendChild(btn);
@@ -1510,7 +1521,13 @@ function setClusterStatus(message, tone = "") {
   status.dataset.tone = tone;
 }
 
-async function runInvestigation(domain, { clusterKey = "" } = {}) {
+async function runInvestigation(domain, { clusterKey = "", newSubmission = false } = {}) {
+  const revisionTarget = $("dossier-revision-target");
+  if (newSubmission && revisionTarget.value) {
+    revisionTarget.value = "";
+    applySelectedRevisionTarget();
+    $("dossier-domain-input").value = domain;
+  }
   $("btn-investigate-domain").disabled = true;
   if ($("investigation-test-mode").checked) {
     state.currentInvestigation = { persist_db: false };
@@ -1530,7 +1547,7 @@ async function runInvestigation(domain, { clusterKey = "" } = {}) {
     $("dossier-category-select").value = inv.category_claim || "judol";
     const aiText = inv.ai_summary?.summary_id || "";
     if (aiText) $("dossier-summary-override").value = aiText;
-    const firstDestination = $("abuse-ticket-list [data-ticket-field='tujuan']");
+    const firstDestination = document.querySelector("#abuse-ticket-list [data-ticket-field='tujuan']");
     if (inv.rdap?.abuse_email && firstDestination && (!firstDestination.value.trim() || firstDestination.dataset.autoFilled === "true")) {
       firstDestination.value = inv.rdap.abuse_email;
       firstDestination.dataset.autoFilled = "true";

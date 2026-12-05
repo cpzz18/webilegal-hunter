@@ -1,11 +1,10 @@
-"""Deep read-only domain investigator and cross-signal Cluster Finder for Hackathon 303."""
+"""Public-page read-only investigator and cross-signal Cluster Finder for Hackathon 303."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
-import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -33,7 +32,6 @@ from judol_hunter.storage.repository import Repository
 logger = logging.getLogger("judol_hunter.investigator")
 _WIB = timezone(timedelta(hours=7))
 
-_ENV_LINE_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,40}=[^\r\n]*$", re.M)
 _FRAMEWORK_HINTS: tuple[tuple[str, str], ...] = (
     ("wp-content/", "WordPress"),
     ("laravel_session", "Laravel"),
@@ -332,83 +330,6 @@ class DomainInvestigator:
             return 0
         return favicon_mmh3(raw)
 
-    async def _probe_deep_readonly(
-        self,
-        base_url: str,
-        html: str,
-        doh_url: str = "",
-    ) -> dict[str, Any]:
-        """Strictly read-only probes for publicly exposed .env, .git, log, dirlist, sourcemap, sql."""
-        targets: list[tuple[str, str]] = [
-            ("DEEP_ENV", "/.env"),
-            ("DEEP_GIT", "/.git/config"),
-            ("DEEP_LOG", "/storage/logs/laravel.log"),
-            ("SITEMAP", "/sitemap.xml"),
-            ("DEEP_DIRLIST", "/assets/"),
-        ]
-        # Append up to 2 script sourcemap checks if JS bundles are referenced.
-        if html:
-            tree = HTMLParser(html)
-            script_count = 0
-            for sc in tree.css("script[src]"):
-                src = (sc.attributes.get("src") or "").strip()
-                if ".js" in src and not src.startswith("data:"):
-                    js_url = urljoin(base_url, src.split("?", 1)[0])
-                    if urlsplit(js_url).hostname == urlsplit(base_url).hostname:
-                        targets.append(("DEEP_SOURCEMAP", js_url + ".map"))
-                        script_count += 1
-                        if script_count >= 2:
-                            break
-
-        results: list[dict[str, Any]] = []
-        valid_codes: list[str] = []
-
-        async def _check_one(kind: str, path_or_url: str) -> None:
-            full_url = path_or_url if path_or_url.startswith("http") else urljoin(base_url, path_or_url)
-            res = await self._fetch_page(full_url, doh_url=doh_url, max_bytes=65_536)
-            status = int(res["status"] or 0)
-            body = res["text"] or ""
-            head_low = body[:300].lower()
-            is_html_soft404 = "<html" in head_low or "<!doctype" in head_low
-            confirmed = False
-            excerpt = ""
-
-            if status == 200:
-                if kind == "DEEP_ENV" and not is_html_soft404 and len(_ENV_LINE_RE.findall(body)) >= 2:
-                    confirmed = True
-                    excerpt = "\n".join(body.splitlines()[:25])
-                elif kind == "DEEP_GIT" and not is_html_soft404 and ("[core]" in head_low or "[remote" in head_low):
-                    confirmed = True
-                    excerpt = "\n".join(body.splitlines()[:25])
-                elif kind == "DEEP_LOG" and not is_html_soft404 and any(
-                    tok in body[:2000].lower() for tok in ("production.", "stacktrace", "[202", ".php:")
-                ):
-                    confirmed = True
-                    excerpt = "\n".join(body.splitlines()[-25:])
-                elif kind == "DEEP_SOURCEMAP" and not is_html_soft404 and '"mappings"' in body and '"sources"' in body:
-                    confirmed = True
-                    excerpt = body[:400]
-                elif kind == "DEEP_DIRLIST" and "index of /" in body[:1500].lower() and "<a href=" in body[:3000].lower():
-                    confirmed = True
-                    excerpt = body[:500]
-                elif kind == "SITEMAP" and ("<urlset" in head_low or "<sitemapindex" in head_low):
-                    excerpt = body[:400]
-
-            results.append(
-                {
-                    "target": urlsplit(full_url).path or "/",
-                    "kind": kind,
-                    "status": status,
-                    "confirmed": confirmed,
-                    "excerpt": excerpt[:600],
-                }
-            )
-            if confirmed and kind not in valid_codes:
-                valid_codes.append(kind)
-
-        await asyncio.gather(*(_check_one(k, p) for k, p in targets))
-        return {"checks": results, "confirmed_codes": valid_codes}
-
     def _correlate_cluster(
         self,
         *,
@@ -556,10 +477,7 @@ class DomainInvestigator:
         }
         analysis = score_page(canon if canon.ok else normalize_url(start_url), final_url, int(home_res["status"] or 0), parsed, has_ai=True)
 
-        fav_hash, deep_res = await asyncio.gather(
-            self._fetch_favicon_hash(final_url, html, doh_url=doh_url),
-            self._probe_deep_readonly(final_url, html, doh_url=doh_url),
-        )
+        fav_hash = await self._fetch_favicon_hash(final_url, html, doh_url=doh_url)
         trackers = extract_trackers_and_ads(html)
         legal_claims = extract_legal_claims(html, parsed["text"])
 
@@ -613,7 +531,7 @@ class DomainInvestigator:
             origin_ip=origin_ip,
             mirror_links=mirror_links,
         )
-        cluster_claim = [m["domain"] for m in cluster_info["members"][:20]]
+        cluster_claim = [m["domain"] for m in cluster_info["members"][:200]]
 
         # Build strictly evidence-backed auto claims (never hallucinate items).
         suggested_claims: list[str] = []
@@ -635,8 +553,7 @@ class DomainInvestigator:
                 suggested_claims.append("KLASTER_10")
         elif cluster_info["total_domains"] >= 2:
             suggested_claims.append("KLASTER_SIG1")
-        for deep_code in deep_res["confirmed_codes"]:
-            suggested_claims.append(deep_code)
+
         if legal_claims:
             suggested_claims.append("LEGAL_CLAIM")
         if trackers["ad_networks"]:
@@ -693,7 +610,6 @@ class DomainInvestigator:
             "mirror_links": mirror_links[:15],
             "cluster": cluster_info,
             "cluster_claim": cluster_claim,
-            "deep_probes": deep_res,
             "legal_claims": legal_claims,
             "payment_candidates": payment_info["candidates"],
             "payment_flags": {

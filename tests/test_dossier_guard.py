@@ -29,16 +29,25 @@ def test_dossier_guard_clean_pass() -> None:
 
 
 def test_dossier_guard_required_blockers() -> None:
-    bad_seed = evaluate_dossier_guard(seed_domain="not a domain", selected_codes=["KLASTER_SIG1"])
+    fresh = datetime.now(timezone.utc).isoformat()
+    bad_seed = evaluate_dossier_guard(seed_domain="not a domain", selected_codes=["KLASTER_SIG1"], found_at=fresh)
     assert bad_seed.ok is False
     assert {b.code for b in bad_seed.blockers} == {"INVALID_SEED_DOMAIN"}
 
-    no_codes = evaluate_dossier_guard(seed_domain="slot88.cfd", selected_codes=[])
+    no_codes = evaluate_dossier_guard(seed_domain="slot88.cfd", selected_codes=[], found_at=fresh)
     assert {b.code for b in no_codes.blockers} == {"NO_CLAIMS_SELECTED"}
+
+    juri_only = evaluate_dossier_guard(
+        seed_domain="slot88.cfd",
+        selected_codes=["PAY_DOSSIER"],
+        found_at=fresh,
+    )
+    assert "NO_SCORABLE_CLAIMS" in {b.code for b in juri_only.blockers}
 
     missing_ref = evaluate_dossier_guard(
         seed_domain="slot88.cfd",
         selected_codes=["ACT_TICKET"],
+        found_at=fresh,
         abuse_tickets=[{"ref_id": ""}],
     )
     assert "ACT_MISSING_REF_ID" in {b.code for b in missing_ref.blockers}
@@ -46,6 +55,7 @@ def test_dossier_guard_required_blockers() -> None:
     dropped_rev = evaluate_dossier_guard(
         seed_domain="slot88.cfd",
         selected_codes=["KLASTER_SIG1"],
+        found_at=fresh,
         previous_codes=["KLASTER_SIG2"],
         is_revision=True,
         next_revision=2,
@@ -56,6 +66,7 @@ def test_dossier_guard_required_blockers() -> None:
     rev_limit = evaluate_dossier_guard(
         seed_domain="slot88.cfd",
         selected_codes=["KLASTER_SIG1"],
+        found_at=fresh,
         previous_codes=["KLASTER_SIG1"],
         is_revision=True,
         next_revision=7,
@@ -79,6 +90,7 @@ def test_dossier_guard_allows_act_milestone_upgrade_on_revision() -> None:
         found_at="2026-12-06T10:00:00+00:00",
         is_revision=True,
         next_revision=2,
+        now_utc=datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc),
     )
     assert res.ok is True
     assert res.blockers == ()
@@ -91,20 +103,22 @@ def test_dossier_guard_requires_two_active_documented_routes_for_multirail() -> 
     ]
     valid = evaluate_dossier_guard(
         seed_domain="slot88.cfd",
-        selected_codes=["ACT_MULTIRAIL"],
+        selected_codes=["EVID_BASIC", "ACT_MULTIRAIL"],
+        found_at=datetime.now(timezone.utc).isoformat(),
         abuse_tickets=tickets,
-        screenshot_slots={"abuse_ticket_reg1__sent", "abuse_ticket_host1__reply"},
+        screenshot_slots={"main", "abuse_ticket_reg1__sent", "abuse_ticket_host1__reply"},
     )
     assert valid.ok is True
 
     same_route = evaluate_dossier_guard(
         seed_domain="slot88.cfd",
-        selected_codes=["ACT_MULTIRAIL"],
+        selected_codes=["EVID_BASIC", "ACT_MULTIRAIL"],
+        found_at=datetime.now(timezone.utc).isoformat(),
         abuse_tickets=[
             tickets[0],
             {"ticket_id": "reg2", "jalur": "Abuse registrar", "ref_id": "REG-2", "status": "Terkirim"},
         ],
-        screenshot_slots={"abuse_ticket_reg1__sent", "abuse_ticket_reg2__sent"},
+        screenshot_slots={"main", "abuse_ticket_reg1__sent", "abuse_ticket_reg2__sent"},
     )
     assert "ACT_MULTIRAIL_EVIDENCE_REQUIRED" in {issue.code for issue in same_route.blockers}
 
@@ -112,14 +126,15 @@ def test_dossier_guard_requires_two_active_documented_routes_for_multirail() -> 
 def test_dossier_guard_requires_reply_status_for_act_ack() -> None:
     res = evaluate_dossier_guard(
         seed_domain="slot88.cfd",
-        selected_codes=["ACT_ACK"],
+        selected_codes=["EVID_BASIC", "ACT_ACK"],
+        found_at=datetime.now(timezone.utc).isoformat(),
         abuse_tickets=[{
             "ticket_id": "reg1",
             "jalur": "Abuse registrar",
             "ref_id": "REG-1",
             "status": "Terkirim",
         }],
-        screenshot_slots={"abuse_ticket_reg1__sent"},
+        screenshot_slots={"main", "abuse_ticket_reg1__sent"},
     )
     assert "ACT_ACK_EVIDENCE_REQUIRED" in {issue.code for issue in res.blockers}
 
@@ -147,10 +162,30 @@ def test_dossier_guard_non_blocking_warnings_for_mistakes() -> None:
         "CLUSTER_REQUIREMENT_UNMET",
     }.issubset(blocker_codes)
     assert "ACT_TICKET_EVIDENCE_REQUIRED" in blocker_codes
+    assert "STALE_FOUND_AT" in blocker_codes
     warn_codes = {w.code for w in res.warnings}
     assert {
-        "STALE_FOUND_AT",
         "DUPLICATE_CLUSTER_OR_SEED",
         "NETRA_NOT_CONFIRMED",
         "COOLDOWN_ACTIVE",
     }.issubset(warn_codes)
+
+
+def test_dossier_guard_requires_fresh_timezone_aware_found_at() -> None:
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    common = {"seed_domain": "slot88.cfd", "selected_codes": ["EVID_ACTIVE"], "now_utc": now}
+
+    missing = evaluate_dossier_guard(**common)
+    assert "MISSING_FOUND_AT" in {issue.code for issue in missing.blockers}
+
+    no_timezone = evaluate_dossier_guard(**common, found_at="2026-12-06T10:00:00")
+    assert "INVALID_FOUND_AT" in {issue.code for issue in no_timezone.blockers}
+
+    future = evaluate_dossier_guard(**common, found_at="2026-12-06T13:00:00+00:00")
+    assert "FUTURE_FOUND_AT" in {issue.code for issue in future.blockers}
+
+    stale = evaluate_dossier_guard(
+        **common,
+        found_at=(now - timedelta(hours=25)).isoformat(),
+    )
+    assert "STALE_FOUND_AT" in {issue.code for issue in stale.blockers}

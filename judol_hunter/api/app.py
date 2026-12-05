@@ -99,7 +99,7 @@ class DossierBuildRequest(BaseModel):
     seed_domain: str = Field(min_length=3, max_length=255)
     category_claim: str = Field(default="judol", max_length=32)
     selected_codes: list[str] = Field(min_length=1, max_length=40)
-    cluster_claim: list[str] | None = None
+    cluster_claim: list[str] | None = Field(default=None, max_length=200)
     abuse_tickets: list[AbuseTicketInput] | None = Field(default=None, max_length=20)
     screenshots_b64: dict[str, str] = Field(default_factory=dict, max_length=20)
     investigation: dict[str, Any] = Field(default_factory=dict)
@@ -441,6 +441,8 @@ def create_app(
             inv = payload.investigation or {"seed_domain": payload.seed_domain}
             prev_ev = {}
 
+        inv = dict(inv)
+        inv.pop("deep_probes", None)
         if not inv.get("seed_domain"):
             inv = {**inv, "seed_domain": payload.seed_domain}
         incoming_tickets = [t.model_dump() for t in payload.abuse_tickets] if payload.abuse_tickets is not None else None

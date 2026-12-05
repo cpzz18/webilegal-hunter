@@ -9,8 +9,8 @@ Tool Python untuk mengumpulkan, memverifikasi, dan menyaring kandidat situs ileg
 - **Collector Pasif Multi-Sumber & Multi-Key Failover:** Mengambil kandidat dari URLScan (query terkunci konteks Indonesia) dengan **rotasi banyak API key `urlscan.io` otomatis** saat key aktif terkena limit/ditolak, pivot IP non-CDN, CertStream CT logs, seed manual, dan ekspansi bio-link aggregator 1-hop (`heylink.me`, `heylink.id`, `linktr.ee`, `desty.page`, `sflink.ink`, dll.) dengan pengaman anti-loop & backpressure antrean.
 - **Filter Ketat Wajib Indonesia (Hybrid 2-Lapis):** Situs yang memiliki sinyal bahasa/pembayaran/domain Indonesia eksplisit lolos cepat secara deterministik (Fast-Track), situs asing langsung ditolak, dan kandidat abu-abu/SPA diteruskan ke AI.
 - **One-Time Startup Cleanup:** Saat server dijalankan (`make dev` / `judol-hunter serve`), database dan file `ready_links.csv`/`ready_links.txt` otomatis diaudit 1 kali di awal untuk membuang link non-Indonesia lama dan mengoreksi kategori historis yang keliru.
-- **Multi-Model AI Failover & Netra Uncensored (30 RPM):** Urutan otomatis `Netra -> DeepSeek -> Gemini -> 9Router -> xAI Grok -> Groq`. Preset wajib Hackathon 303 memakai `deepseek/deepseek-v4.1-flash:uncensored` lewat `https://api.netra.sh/v1` dengan sliding-window rate limiter 24 RPM (aman di bawah 30 RPM).
-- **Cluster Finder & Dossier Builder (Hackathon 303):** Mengelompokkan kandidat aktif lintas sinyal independen (favicon `mmh3`, Tracker ID `G-`/`GTM-`/`ca-pub-`/Pixel, `crt.sh` SAN, origin IP), menjalankan probe read-only, menerima banyak gambar bukti dan beberapa tiket abuse dengan status/hasil per jalur, melacak kuota `4 klaster / 60 submit / jeda 5 menit / maks 5 revisi`, lalu mengekspor **`claims.json`** dan **`dossier.pdf`** (*text layer*, ≤ 25 MB, `evidence_page` eksak) ke `data/dossiers/`.
+- **Multi-Model AI Failover & Netra Uncensored (30 RPM):** Urutan otomatis `Netra -> DeepSeek -> Gemini -> 9Router -> xAI Grok -> Groq`. Preset wajib Hackathon 303 memakai `deepseek/deepseek-v4.1-flash:uncensored` lewat `https://api.netraruntime.com/v1` dengan sliding-window rate limiter 24 RPM (aman di bawah 30 RPM).
+- **Cluster Finder & Dossier Builder (Hackathon 303):** Mengelompokkan kandidat aktif lintas sinyal independen (favicon `mmh3`, Tracker ID `G-`/`GTM-`/`ca-pub-`/Pixel, `crt.sh` SAN, origin IP), menganalisis halaman publik tanpa mengambil berkas konfigurasi atau data privat, menerima banyak gambar bukti dan beberapa tiket abuse dengan status/hasil per jalur, melacak kuota `4 klaster / 60 submit / jeda 5 menit / maks 5 revisi`, lalu mengekspor **`claims.json`** dan **`dossier.pdf`** (*text layer*, ≤ 25 MB, `evidence_page` eksak) ke `data/dossiers/`.
 - **Import Klaster Persisten:** Impor `.xlsx`, `.csv`, `.tsv`, `.txt`, atau `.json` disimpan di tabel SQLite `imported_clusters` dan `imported_cluster_members`, tersedia kembali setelah restart, dan dapat menjadi konteks investigasi serta dossier. Hanya domain yang dipilih yang diinvestigasi; anggota lain dicantumkan sebagai data sumber yang belum diverifikasi dan tidak otomatis menjadi `cluster_claim` atau menambah skor.
 - **Evidence-Aware Pre-Flight Guard & Auto-Load Revisi:** UI dan API memblokir klaim yang belum memenuhi bukti prasyarat, termasuk dua jalur tindakan aktif dan bukti terpisah untuk `ACT_MULTIRAIL`. File dan tiket lama dipertahankan pada revisi. AI yang tidak tercatat ditampilkan sebagai tidak diketahui; waktu pembuatan dossier dibedakan dari waktu observasi.
 - **Tool Gabung Data Scraping Anti-Duplikat (`merge`):** Menggabungkan hasil scraping teman dari file **`.xlsx`** (zero dependency, termasuk multi-sheet & hyperlink), **`.csv`/`.tsv`**, **`.txt`/`.log`/`.md`**, **`.json`/`.jsonl`**, **`.db`/`.sqlite`** (mode read-only + merge `domain_fingerprints`), atau 1 folder sekaligus ke `data/hunter.db`, dengan pengecekan duplikat **sebelum masuk DB** dan runner praktis via `Makefile` maupun `hunter.bat` di Windows.
@@ -77,13 +77,15 @@ GROK_API_KEY=
 GROQ_API_KEY=
 ```
 
+Isi `HUNTER_TEAM_CONTACT` dengan email kontak tim yang benar. Setelah mengubah `.env`, restart server. Aplikasi mencari `.env` di root proyek; variabel proses yang tidak kosong diprioritaskan daripada nilai di file.
+
 *(Alias `HUNTER_URLSCAN_API_KEYS=` juga didukung dan digabung otomatis dengan `HUNTER_URLSCAN_API_KEY=`.)*
 
 Daftar variabel provider & model default:
 
 | Provider | API Key | Variabel Model (pisah koma untuk failover) | Base URL Opsional |
 | --- | --- | --- | --- |
-| Netra (Wajib Lomba) | `NETRA_API_KEY` | `NETRA_MODEL` (`deepseek/deepseek-v4.1-flash:uncensored`) | `NETRA_BASE_URL` (`https://api.netra.sh/v1`) |
+| Netra (Wajib Lomba) | `NETRA_API_KEY` | `NETRA_MODEL` (`deepseek/deepseek-v4.1-flash:uncensored`) | `NETRA_BASE_URL` (`https://api.netraruntime.com/v1`) |
 | DeepSeek | `DEEPSEEK_API_KEY` | `DEEPSEEK_MODEL` (`deepseek-chat,deepseek-reasoner`) | `DEEPSEEK_BASE_URL` |
 | Gemini | `GEMINI_API_KEY` | `GEMINI_MODEL` (`gemini-3.5-flash-lite,gemini-flash-lite-latest,gemini-3.1-flash-lite`) | — |
 | 9Router | `NINEROUTER_API_KEY` | `NINEROUTER_MODEL` (`combo/free`) | `NINEROUTER_BASE_URL` |

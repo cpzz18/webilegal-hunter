@@ -7,6 +7,7 @@ import base64
 import io
 import json
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -27,46 +28,8 @@ def _sample_png_b64() -> str:
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def test_investigator_deep_probe_rejects_soft_404_and_confirms_real_exposure(tmp_path: Path, monkeypatch) -> None:
-    repo = Repository(tmp_path / "inv.db")
-    ai = MultiProviderAIJudge(())
-    inv = DomainInvestigator(repo=repo, ai_judge=ai)
-
-    async def fake_fetch(url: str, doh_url: str = "", max_bytes: int = 262_144):
-        if url.endswith("/.env"):
-            return {
-                "ok": True,
-                "status": 200,
-                "final_url": url,
-                "headers": {},
-                "bytes": b"APP_ENV=production\nDB_HOST=10.0.0.5\n",
-                "text": "APP_ENV=production\nDB_HOST=10.0.0.5\n",
-                "error": "",
-            }
-        if url.endswith("/.git/config"):
-            # Soft-404 HTML must be rejected cleanly!
-            html_soft = b"<!doctype html><html><body>Not Found</body></html>"
-            return {
-                "ok": True,
-                "status": 200,
-                "final_url": url,
-                "headers": {},
-                "bytes": html_soft,
-                "text": html_soft.decode(),
-                "error": "",
-            }
-        return {"ok": True, "status": 404, "final_url": url, "headers": {}, "bytes": b"", "text": "", "error": ""}
-
-    monkeypatch.setattr(inv, "_fetch_page", fake_fetch)
-    try:
-        res = asyncio.run(inv._probe_deep_readonly("https://slot123.xyz", "<html></html>"))
-        assert res["confirmed_codes"] == ["DEEP_ENV"]
-        git_entry = next(c for c in res["checks"] if c["kind"] == "DEEP_GIT")
-        assert git_entry["confirmed"] is False
-    finally:
-        asyncio.run(inv.aclose())
-        asyncio.run(ai.aclose())
-        repo.close()
+def _fresh_found_at() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def test_imported_cluster_investigation_persists_selected_domain_without_peer_probes(tmp_path: Path, monkeypatch) -> None:
@@ -98,7 +61,10 @@ def test_imported_cluster_investigation_persists_selected_domain_without_peer_pr
     async def fake_sans(*args, **kwargs):
         return []
 
+    requested_urls: list[str] = []
+
     async def fake_page(url: str, doh_url: str = "", max_bytes: int = 262_144):
+        requested_urls.append(url)
         if url.endswith("/"):
             body = "<html><head><title>Test</title></head><body>Read-only fixture</body></html>"
             return {
@@ -115,9 +81,6 @@ def test_imported_cluster_investigation_persists_selected_domain_without_peer_pr
     async def fake_favicon(*args, **kwargs):
         return 0
 
-    async def fake_deep(*args, **kwargs):
-        return {"checks": [], "confirmed_codes": []}
-
     async def fake_summary(_investigation):
         return {"summary_id": "", "category_suggestion": "tidak_yakin"}
 
@@ -128,7 +91,6 @@ def test_imported_cluster_investigation_persists_selected_domain_without_peer_pr
     monkeypatch.setattr(inv, "_fetch_urlscan_archive", fake_empty)
     monkeypatch.setattr(inv, "_fetch_page", fake_page)
     monkeypatch.setattr(inv, "_fetch_favicon_hash", fake_favicon)
-    monkeypatch.setattr(inv, "_probe_deep_readonly", fake_deep)
     monkeypatch.setattr(ai, "summarize_investigation_with_ai", fake_summary)
 
     async def investigate_both():
@@ -150,6 +112,8 @@ def test_imported_cluster_investigation_persists_selected_domain_without_peer_pr
         assert result["imported_cluster"]["member_domains_sample"] == ["bola88alpha.com", "bola88beta.com"]
         assert manual_result["persist_db"] is False
         assert manual_result["imported_cluster"] is None
+        assert not any(url.endswith(("/.env", "/.git/config", "/storage/logs/laravel.log")) for url in requested_urls)
+        assert "deep_probes" not in result
         with sqlite3.connect(db_path) as conn:
             assert conn.execute("SELECT COUNT(*) FROM candidates").fetchone()[0] == 0
             assert conn.execute("SELECT COUNT(*) FROM domain_fingerprints").fetchone()[0] == 1
@@ -181,7 +145,7 @@ def test_dossier_builder_produces_text_layer_pdf_with_exact_evidence_pages(tmp_p
     investigation = {
         "seed_domain": "contoh-slot123.xyz",
         "target_url": "https://contoh-slot123.xyz/",
-        "found_at": "2026-12-06T10:15:00+07:00",
+        "found_at": _fresh_found_at(),
         "http_status": 200,
         "http_headers": {"server": "cloudflare", "content-type": "text/html"},
         "page_title": "CONTOH88 - Situs Slot Gacor & Togel 4D",
@@ -229,16 +193,12 @@ def test_dossier_builder_produces_text_layer_pdf_with_exact_evidence_pages(tmp_p
             "member_domains_sample": ["contoh-slot123.xyz", "slot123-login.com"],
             "members_independently_verified": False,
         },
-        "deep_probes": {
-            "checks": [{"target": "/.env", "kind": "DEEP_ENV", "status": 200, "confirmed": True, "excerpt": "APP_ENV=production\nDB_DATABASE=slot123"}],
-            "confirmed_codes": ["DEEP_ENV"],
-        },
         "legal_claims": [{"klaim": "Klaim lisensi PAGCOR", "detail": "PAGCOR tanpa nomor lisensi"}],
         "payment_candidates": [{"metode": "Bank", "instrumen": "BCA", "detail": "7390118842"}],
         "payment_flags": {"has_bank": True, "has_ewallet": True, "has_qris": True, "has_va": True, "min_deposit_mentions": ["10.000"]},
         "keyword_evidence": {"category_heuristic": "judol", "heuristic_score": 96, "signals": ["judol:slot_gacor"]},
         "ai_summary": {
-            "ai_used": ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"],
+            "ai_used": ["deepseek/deepseek-v4.1-flash:uncensored via api.netraruntime.com"],
             "category_suggestion": "judol",
             "summary_id": "Portal judi daring aktif berbahasa Indonesia dengan klaster lintas 3 sinyal.",
             "payment_notes": [{"metode": "Bank", "detail": "BCA 7390118842", "atas_nama": "PT Sinar", "catatan": "Utama"}],
@@ -256,12 +216,15 @@ def test_dossier_builder_produces_text_layer_pdf_with_exact_evidence_pages(tmp_p
             "KLASTER_3",
             "PAY_BANK",
             "ADS_NETWORK",
-            "DEEP_ENV",
             "ACT_TICKET",
         ],
         category_claim="judol",
-        abuse_tickets=[{"jalur": "Abuse registrar", "tujuan": "abuse@namecheap.com", "ref_id": "HS-2291-XYZ", "status": "Terkirim"}],
-        screenshots_b64={"main": _sample_png_b64(), "deposit": _sample_png_b64()},
+        abuse_tickets=[{"ticket_id": "reg-reported", "jalur": "Abuse registrar", "tujuan": "abuse@namecheap.com", "ref_id": "HS-2291-XYZ", "status": "Terkirim"}],
+        screenshots_b64={
+            "main": _sample_png_b64(),
+            "deposit": _sample_png_b64(),
+            "abuse_ticket_reg-reported__sent": _sample_png_b64(),
+        },
         revision=1,
     )
 
@@ -274,10 +237,11 @@ def test_dossier_builder_produces_text_layer_pdf_with_exact_evidence_pages(tmp_p
     claims_data = json.loads(claims_path.read_text(encoding="utf-8"))
     assert claims_data["submission_id"] == "SUB-000123"
     assert claims_data["seed_domain"] == "contoh-slot123.xyz"
-    assert claims_data["ai_used"] == ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"]
+    assert claims_data["ai_used"] == ["deepseek/deepseek-v4.1-flash:uncensored via api.netraruntime.com"]
+    assert "contact" not in claims_data
     assert claims_data["imported_cluster"]["cluster_key"] == "import:team:bola88"
     assert claims_data["imported_cluster"]["members_independently_verified"] is False
-    assert pkg["capped_points"] == 20  # raw 1+2+2+3+4+3+3+3 = 21 -> capped to 20
+    assert pkg["capped_points"] == 18  # DEEP_* is not an accepted item_code.
 
     # Verify real PDF text layer and exact alignment between claims[].evidence_page and PDF pages!
     reader = PdfReader(str(pdf_path))
@@ -286,6 +250,8 @@ def test_dossier_builder_produces_text_layer_pdf_with_exact_evidence_pages(tmp_p
     pdf_text = "\n".join(page.extract_text() or "" for page in reader.pages)
     assert "team.xlsx" in pdf_text
     assert "belum diverifikasi" in pdf_text
+    assert "Bagian yang Dibantu AI" in pdf_text
+    assert "AI membantu klasifikasi kandidat" in pdf_text
 
     expected_markers = {
         "EVID_BASIC": "Bukti Situs Aktif",
@@ -293,7 +259,6 @@ def test_dossier_builder_produces_text_layer_pdf_with_exact_evidence_pages(tmp_p
         "KLASTER_SIG2": "Klaster Operator",
         "PAY_BANK": "Instrumen Pembayaran Publik",
         "ADS_NETWORK": "Jaringan Iklan, Pelacak",
-        "DEEP_ENV": "Pemeriksaan Aset Terbuka",
         "ACT_TICKET": "HS-2291-XYZ",
     }
     claim_page_lookup = {c["item_code"]: c["evidence_page"] for c in claims_data["claims"]}
@@ -306,12 +271,16 @@ def test_dossier_builder_produces_text_layer_pdf_with_exact_evidence_pages(tmp_p
     pkg_v2 = builder.build_package(
         submission_id="SUB-000123",
         investigation=investigation,
-        selected_codes=["EVID_BASIC", "KLASTER_SIG2", "PAY_BANK", "ACT_ACK"],
+        selected_codes=["EVID_BASIC", "KLASTER_SIG2", "PAY_BANK", "ACT_TICKET"],
         category_claim="judol",
         existing_evidence=pkg["evidence_state"],
         revision=2,
     )
-    assert set(pkg_v2["evidence_state"]["screenshot_files"].keys()) == {"main", "deposit"}
+    assert set(pkg_v2["evidence_state"]["screenshot_files"].keys()) == {
+        "main",
+        "deposit",
+        "abuse_ticket_reg-reported__sent",
+    }
 
 
 def test_dossier_builder_keeps_provenance_unknown_and_appends_screenshots(tmp_path: Path) -> None:
@@ -322,9 +291,17 @@ def test_dossier_builder_keeps_provenance_unknown_and_appends_screenshots(tmp_pa
         dossier_dir=tmp_path / "dossiers",
     )
     builder = DossierBuilder(cfg)
+    with pytest.raises(ValueError, match="found_at wajib"):
+        builder.build_package(
+            submission_id="SUB-000124",
+            investigation={"seed_domain": "evidence-example.cfd"},
+            selected_codes=["EVID_ACTIVE"],
+            category_claim="judol",
+        )
+
     pkg = builder.build_package(
         submission_id="SUB-000124",
-        investigation={"seed_domain": "evidence-example.cfd", "ai_summary": {}},
+        investigation={"seed_domain": "evidence-example.cfd", "found_at": _fresh_found_at(), "ai_summary": {}},
         selected_codes=["EVID_BASIC"],
         category_claim="judol",
         screenshots_b64={
@@ -334,19 +311,19 @@ def test_dossier_builder_keeps_provenance_unknown_and_appends_screenshots(tmp_pa
     )
 
     claims = json.loads(Path(pkg["claims_path"]).read_text(encoding="utf-8"))
-    assert claims["found_at"] == ""
+    assert claims["found_at"]
     assert claims["generated_at"]
     assert claims["ai_used"] == ["Tidak tercatat"]
     assert set(pkg["evidence_state"]["screenshot_files"]) == {"main__first", "main__second"}
     pdf_text = "\n".join(page.extract_text() or "" for page in PdfReader(pkg["pdf_path"]).pages)
     assert "Tidak tercatat" in pdf_text
-    assert "Waktu observasi tidak tercatat" in pdf_text
+    assert "Waktu observasi investigasi" in pdf_text
     assert "Screenshot Utama 1" in pdf_text
     assert "Screenshot Utama 2" in pdf_text
 
     revised = builder.build_package(
         submission_id="SUB-000124",
-        investigation={"seed_domain": "evidence-example.cfd"},
+        investigation={"seed_domain": "evidence-example.cfd", "found_at": _fresh_found_at()},
         selected_codes=["EVID_BASIC"],
         category_claim="judol",
         existing_evidence=pkg["evidence_state"],
@@ -358,6 +335,66 @@ def test_dossier_builder_keeps_provenance_unknown_and_appends_screenshots(tmp_pa
         "main__second",
         "main__third",
     }
+
+
+def test_dossier_builder_includes_configured_team_contact(tmp_path: Path) -> None:
+    cfg = Config(
+        db_path=tmp_path / "contact.db",
+        ready_csv_path=tmp_path / "ready.csv",
+        ready_txt_path=tmp_path / "ready.txt",
+        dossier_dir=tmp_path / "dossiers",
+        team_contact="team@example.test",
+    )
+    pkg = DossierBuilder(cfg).build_package(
+        submission_id="SUB-CONTACT",
+        investigation={
+            "seed_domain": "contact-example.cfd",
+            "found_at": _fresh_found_at(),
+        },
+        selected_codes=["EVID_ACTIVE"],
+        category_claim="judol",
+    )
+
+    claims = json.loads(Path(pkg["claims_path"]).read_text(encoding="utf-8"))
+
+    assert claims["contact"] == "team@example.test"
+
+
+def test_dossier_builder_sanitizes_legacy_probes_and_keeps_21_cluster_domains(tmp_path: Path) -> None:
+    cfg = Config(
+        db_path=tmp_path / "sanitized.db",
+        ready_csv_path=tmp_path / "ready.csv",
+        ready_txt_path=tmp_path / "ready.txt",
+        dossier_dir=tmp_path / "dossiers",
+    )
+    cluster_domains = [f"cluster-{index}.example" for index in range(1, 22)]
+    pkg = DossierBuilder(cfg).build_package(
+        submission_id="SUB-000125",
+        investigation={
+            "seed_domain": "evidence-example.cfd",
+            "found_at": _fresh_found_at(),
+            "deep_probes": {
+                "checks": [{
+                    "kind": "DEEP_ENV",
+                    "target": "/.env",
+                    "excerpt": "APP_PASSWORD=synthetic-secret",
+                }],
+            },
+        },
+        selected_codes=["EVID_ACTIVE"],
+        category_claim="judol",
+        cluster_claim=cluster_domains,
+    )
+
+    claims = json.loads(Path(pkg["claims_path"]).read_text(encoding="utf-8"))
+    raw_investigation = json.loads(
+        (Path(pkg["pdf_path"]).parent / "evidence" / "investigation_raw.json").read_text(encoding="utf-8")
+    )
+    pdf_text = "\n".join(page.extract_text() or "" for page in PdfReader(pkg["pdf_path"]).pages)
+    assert claims["cluster_claim"] == cluster_domains
+    assert "deep_probes" not in raw_investigation
+    assert "DEEP_ENV" not in pdf_text
+    assert "synthetic-secret" not in pdf_text
 
 
 def test_dossier_builder_rejects_invalid_image_payload() -> None:

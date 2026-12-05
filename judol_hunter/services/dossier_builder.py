@@ -14,6 +14,7 @@ from fpdf import FPDF
 from PIL import Image, UnidentifiedImageError
 
 from judol_hunter.config import Config
+from judol_hunter.domain.dossier_guard import parse_found_at_age_hours
 from judol_hunter.domain.fingerprint import (
     ALLOWED_CATEGORY_CLAIMS,
     ITEM_CATALOG,
@@ -22,6 +23,7 @@ from judol_hunter.domain.fingerprint import (
 )
 
 MAX_PDF_BYTES = 25 * 1024 * 1024  # 25 MB official handbook limit
+MAX_CLAIMS_JSON_BYTES = 64 * 1024
 MAX_EVIDENCE_FILE_BYTES = 8 * 1024 * 1024
 MAX_EVIDENCE_TOTAL_BYTES = 20 * 1024 * 1024
 MAX_EVIDENCE_FILES = 20
@@ -347,28 +349,37 @@ def _render_evidence_sections(
     for index, (_, image) in enumerate(_screenshots_for_slot(screenshots, "ads"), start=1):
         pdf.embed_screenshot(image, f"Screenshot Rantai Iklan / Redirect {index} | {investigation.get('seed_domain', '')}")
 
-    # --- Section 8: Pemeriksaan Lebih Dalam Read-Only ---
+    # --- Section 7: Metode AI & Baseline ---
     pdf.add_page()
-    _mark(("DEEP_DIRLIST", "DEEP_SOURCEMAP", "DEEP_GIT", "DEEP_LOG", "DEEP_ENV", "DEEP_PMA", "DEEP_SQL", "DEEP_SOURCE", "DEEP_DATA", "DEEP_WRITE"))
-    pdf.section_heading("7. Pemeriksaan Aset Terbuka (Read-Only)")
-    probes = (investigation.get("deep_probes") or {}).get("checks") or []
-    probe_lines = [
-        f"{p.get('target', '-'):<28} | HTTP {p.get('status', 0):<4} | valid={str(p.get('confirmed', False))}"
-        for p in probes
-    ]
-    pdf.code_block("\n".join(probe_lines) or "(tidak ada)")
-    for p in probes:
-        if p.get("confirmed") and p.get("excerpt"):
-            pdf.set_font("Helvetica", "B", 9)
-            pdf.cell(180, 5, _pdf_safe(f"Cuplikan {p['target']} ({p['kind']}):"), new_x="LMARGIN", new_y="NEXT")
-            pdf.code_block(str(p["excerpt"]), font_size=7)
-    for index, (_, image) in enumerate(_screenshots_for_slot(screenshots, "deep"), start=1):
-        pdf.embed_screenshot(image, f"Screenshot Pemeriksaan Aset Publik {index} | {investigation.get('seed_domain', '')}")
+    pdf.section_heading("7. Metode AI & Baseline Saat Diperiksa")
+    ai_used = (investigation.get("ai_summary") or {}).get("ai_used") or []
+    ai_method = (
+        "AI membantu klasifikasi kandidat dan merangkum hasil investigasi; tim memeriksa bukti dan klaim sebelum submit."
+        if ai_used and "Tidak tercatat" not in ai_used
+        else "Pemakaian AI tidak tercatat dan tidak diklaim; tim perlu memeriksa bukti dan klaim secara langsung."
+    )
+    pdf.kv_table(
+        [
+            ("AI Digunakan", ", ".join(ai_used or ["Tidak tercatat"])),
+            ("Bagian yang Dibantu AI", ai_method),
+        ]
+    )
+    base = investigation.get("baseline_status") or {}
+    pdf.kv_table(
+        [
+            ("DNS A Active", f"{base.get('dns_active')} ({base.get('a_records', '-')})"),
+            ("HTTP Status Saat Submit", str(base.get("http_status", 0))),
+            ("Baseline Checked At", str(base.get("checked_at", "-"))),
+            ("Dossier Generated At (UTC)", generated_at),
+            ("Safe Browsing", str(base.get("safe_browsing", "-"))),
+            ("Yang Tidak Diklaim", non_claimed_notes or "Eksploitasi sistem/tulis data; isi database tidak diakses."),
+        ]
+    )
 
-    # --- Section 9: Tindakan Abuse & Status Baseline ---
+    # --- Section 8: Tindakan Abuse ---
     pdf.add_page()
     _mark(("ACT_TICKET", "ACT_ADUAN", "ACT_ACK", "ACT_AD", "ACT_NXDOMAIN", "ACT_BLOCK", "ACT_MULTIRAIL", "ACT_FULL"))
-    pdf.section_heading("8. Laporan Abuse, Tindakan, & Baseline Efek")
+    pdf.section_heading("8. Laporan Abuse & Tindakan")
     if abuse_tickets:
         t_lines = [
             f"{t.get('jalur', '-'):<18} | {t.get('tujuan', '-'):<26} | Ref: {t.get('ref_id', '-')} | {t.get('status', 'Terkirim')} | hasil: {t.get('outcome') or '-'}"
@@ -390,19 +401,6 @@ def _render_evidence_sections(
     for index, (_, image) in enumerate(_screenshots_for_slot(screenshots, "abuse"), start=1):
         pdf.embed_screenshot(image, f"Bukti Abuse Tambahan {index} | {investigation.get('seed_domain', '')}")
 
-    base = investigation.get("baseline_status") or {}
-    pdf.section_heading("9. Status Efek Saat Submit (Baseline) & Metode AI")
-    pdf.kv_table(
-        [
-            ("DNS A Active", f"{base.get('dns_active')} ({base.get('a_records', '-')})"),
-            ("HTTP Status Saat Submit", str(base.get("http_status", 0))),
-            ("Baseline Checked At", str(base.get("checked_at", "-"))),
-            ("Dossier Generated At (UTC)", generated_at),
-            ("Safe Browsing", str(base.get("safe_browsing", "-"))),
-            ("AI Digunakan", ", ".join((investigation.get("ai_summary") or {}).get("ai_used") or ["Tidak tercatat"])),
-            ("Yang Tidak Diklaim", non_claimed_notes or "Eksploitasi sistem/tulis data; isi database tidak diakses."),
-        ]
-    )
     return page_map
 
 
@@ -507,13 +505,44 @@ class DossierBuilder:
         revision: int = 1,
     ) -> dict[str, Any]:
         """Generate claims.json, text-layer dossier.pdf (<=25 MB), and raw evidence archive."""
+        investigation = {
+            key: value
+            for key, value in investigation.items()
+            if key != "deep_probes"
+        }
         seed = normalize_seed_domain(investigation.get("seed_domain", ""))
         if not seed:
             raise ValueError("seed_domain tidak valid")
 
+        found_at = str(investigation.get("found_at") or "")
+        found_at_age = parse_found_at_age_hours(found_at)
+        if found_at_age is None:
+            raise ValueError("found_at wajib berupa waktu ISO 8601 valid dengan zona waktu")
+        if found_at_age < 0:
+            raise ValueError("found_at tidak boleh berada di masa depan")
+        if found_at_age > 24:
+            raise ValueError("found_at berumur lebih dari 24 jam")
+
         clean_cat = category_claim.strip().lower()
         if clean_cat not in ALLOWED_CATEGORY_CLAIMS:
             raise ValueError(f"Kategori klaim tidak dikenal: {category_claim!r}")
+
+        raw_cluster_claim = cluster_claim if cluster_claim is not None else investigation.get("cluster_claim") or []
+        if not isinstance(raw_cluster_claim, list):
+            raise ValueError("cluster_claim harus berupa daftar domain")
+        if len(raw_cluster_claim) > 200:
+            raise ValueError("cluster_claim maksimal 200 domain")
+        final_cluster_claim: list[str] = []
+        seen_cluster_domains: set[str] = set()
+        for raw_domain in raw_cluster_claim:
+            if not str(raw_domain).strip():
+                continue
+            domain = normalize_seed_domain(str(raw_domain))
+            if not domain:
+                raise ValueError(f"Domain cluster_claim tidak valid: {raw_domain!r}")
+            if domain != seed and domain not in seen_cluster_domains:
+                final_cluster_claim.append(domain)
+                seen_cluster_domains.add(domain)
 
         prev_ev = existing_evidence or {}
         tickets = abuse_tickets if abuse_tickets is not None else list(prev_ev.get("abuse_tickets") or [])
@@ -523,18 +552,23 @@ class DossierBuilder:
         ev_dir = out_dir / "evidence"
         ev_dir.mkdir(parents=True, exist_ok=True)
 
+        previous_screenshot_files = {
+            slot: rel_file
+            for slot, rel_file in (prev_ev.get("screenshot_files") or {}).items()
+            if str(slot).split("__", 1)[0].casefold() != "deep"
+        }
         merged_shots: dict[str, bytes] = {}
-        for slot, rel_file in (prev_ev.get("screenshot_files") or {}).items():
+        for slot, rel_file in previous_screenshot_files.items():
             p = ev_dir / str(rel_file)
             if p.is_file():
                 merged_shots[slot] = p.read_bytes()
 
-        shot_filenames: dict[str, str] = dict(prev_ev.get("screenshot_files") or {})
+        shot_filenames: dict[str, str] = dict(previous_screenshot_files)
         incoming_shots = screenshots_b64 or {}
         if len(incoming_shots) > MAX_EVIDENCE_FILES:
             raise ValueError(f"Maksimal {MAX_EVIDENCE_FILES} file bukti per dossier")
         encoded_total = 0
-        allowed_roots = {"main", "deposit", "link_alt", "abuse", "ads", "deep"}
+        allowed_roots = {"main", "deposit", "link_alt", "abuse", "ads"}
         for slot, b64 in incoming_shots.items():
             slot_key = str(slot).strip()
             if len(slot_key) > 128:
@@ -570,17 +604,36 @@ class DossierBuilder:
 
         breakdown = calculate_cluster_score(selected_codes)
         valid_codes = list(breakdown.valid_codes)
-        best_ref_id = next((str(t.get("ref_id") or "").strip() for t in tickets if str(t.get("ref_id") or "").strip()), "")
+        if not valid_codes:
+            raise ValueError("Tidak ada klaim yang memenuhi syarat skor untuk dimasukkan")
 
         ai_used_list = list((investigation.get("ai_summary") or {}).get("ai_used") or [])
         if not ai_used_list:
             ai_used_list = ["Tidak tercatat"]
 
-        final_cluster_claim = list(dict.fromkeys(
-            normalize_seed_domain(d) or d.lower()
-            for d in (cluster_claim if cluster_claim is not None else investigation.get("cluster_claim") or [])
-            if str(d).strip()
-        ))[:20]
+        def supporting_ticket_ref_id(code: str) -> str:
+            for ticket in tickets:
+                ref_id = str(ticket.get("ref_id") or "").strip()
+                ticket_id = str(ticket.get("ticket_id") or "").strip().casefold()
+                route = str(ticket.get("jalur") or "").casefold()
+                status = str(ticket.get("status") or "Terkirim").casefold()
+                has_proof = (
+                    any(str(slot).casefold().startswith(f"abuse_ticket_{ticket_id}__") for slot in merged_shots)
+                    if ticket_id
+                    else "abuse" in merged_shots or any(str(slot).casefold().startswith("abuse__") for slot in merged_shots)
+                )
+                if not ref_id or not has_proof:
+                    continue
+                if code == "ACT_ADUAN" and not any(route_name in route for route_name in ("komdigi", "trustpositif")):
+                    continue
+                if code == "ACT_ACK" and status != "dibalas":
+                    continue
+                return ref_id
+            return ""
+
+        for code in valid_codes:
+            if code in {"ACT_TICKET", "ACT_ADUAN", "ACT_ACK"} and not supporting_ticket_ref_id(code):
+                raise ValueError(f"{code} membutuhkan ref_id dan bukti tiket yang sesuai")
 
         summary_text = (
             summary_override.strip()
@@ -592,8 +645,10 @@ class DossierBuilder:
             entries: list[dict[str, Any]] = []
             for code in valid_codes:
                 entry: dict[str, Any] = {"item_code": code, "evidence_page": int(pmap.get(code, 3))}
-                if code.startswith("ACT_") and best_ref_id:
-                    entry["ref_id"] = best_ref_id
+                if code in {"ACT_TICKET", "ACT_ADUAN", "ACT_ACK"}:
+                    supporting_ref_id = supporting_ticket_ref_id(code)
+                    if supporting_ref_id:
+                        entry["ref_id"] = supporting_ref_id
                 entries.append(entry)
             imported = investigation.get("imported_cluster") or None
             imported_provenance = None
@@ -622,6 +677,8 @@ class DossierBuilder:
                 "ai_used": ai_used_list,
                 "contact": self._cfg.team_contact or "ketua@example.com",
             }
+            if payload["contact"].strip().casefold() == "ketua@example.com":
+                del payload["contact"]
             if imported_provenance is not None:
                 payload["imported_cluster"] = imported_provenance
             return payload
@@ -656,7 +713,10 @@ class DossierBuilder:
         assert pdf is not None
         claims_path = out_dir / "claims.json"
         pdf_path = out_dir / "dossier.pdf"
-        claims_path.write_text(json.dumps(claims_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        claims_json = json.dumps(claims_payload, ensure_ascii=False, indent=2)
+        if len(claims_json.encode("utf-8")) > MAX_CLAIMS_JSON_BYTES:
+            raise ValueError("Ukuran claims.json melebihi batas 64 KB")
+        claims_path.write_text(claims_json, encoding="utf-8")
         pdf.output(str(pdf_path))
 
         if pdf_path.stat().st_size > MAX_PDF_BYTES:

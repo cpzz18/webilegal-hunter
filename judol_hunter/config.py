@@ -60,7 +60,7 @@ class Config:
 
 
 def load_dotenv(env_path: Path = Path(".env")) -> None:
-    """Load simple KEY=VALUE lines from .env without overriding already-set env vars."""
+    """Load simple KEY=VALUE lines, preserving non-empty process environment values."""
     if not env_path.is_file():
         return
     for raw_line in env_path.read_text(encoding="utf-8").splitlines():
@@ -70,7 +70,7 @@ def load_dotenv(env_path: Path = Path(".env")) -> None:
         key, _, value = line.partition("=")
         key = key.strip()
         value = value.strip().strip('"').strip("'")
-        if key and key not in os.environ:
+        if key and (key not in os.environ or not os.environ[key].strip()):
             os.environ[key] = value
 
 
@@ -155,7 +155,7 @@ def _build_ai_providers() -> tuple[AIProviderConfig, ...]:
     shorthands = [
         (
             "netra",
-            os.environ.get("NETRA_BASE_URL", "").strip() or "https://api.netra.sh/v1",
+            os.environ.get("NETRA_BASE_URL", "").strip() or "https://api.netraruntime.com/v1",
             os.environ.get("NETRA_API_KEY", "").strip(),
             _split_models(os.environ.get("NETRA_MODEL", ""), "deepseek/deepseek-v4.1-flash:uncensored"),
             35.0,
@@ -227,6 +227,10 @@ def _build_ai_providers() -> tuple[AIProviderConfig, ...]:
 def load_config(env_path: Path | None = Path(".env")) -> Config:
     """Load validated Config from optional .env file and OS environment variables."""
     if env_path is not None:
+        if env_path == Path(".env"):
+            project_env = Path(__file__).resolve().parent.parent / ".env"
+            if project_env.is_file():
+                env_path = project_env
         load_dotenv(env_path)
 
     urlscan_keys = _parse_urlscan_api_keys()

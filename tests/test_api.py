@@ -7,6 +7,7 @@ import io
 import sqlite3
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -24,6 +25,10 @@ def _sample_evidence_image() -> str:
     buf = io.BytesIO()
     Image.new("RGB", (4, 4), (30, 80, 120)).save(buf, format="PNG")
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _fresh_found_at() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def test_personal_scraper_results_csv_export_sheets_and_pop_undo(tmp_path: Path) -> None:
@@ -564,7 +569,7 @@ def test_hackathon_303_dossier_endpoints_quota_and_revision_flow(tmp_path: Path,
             return {
                 "seed_domain": "demo-slot99.cfd",
                 "target_url": "https://demo-slot99.cfd/",
-                "found_at": "2026-12-06T09:00:00+07:00",
+                "found_at": _fresh_found_at(),
                 "http_status": 200,
                 "http_headers": {"server": "cloudflare"},
                 "page_title": "DEMO99 - Situs Slot Gacor",
@@ -575,7 +580,7 @@ def test_hackathon_303_dossier_endpoints_quota_and_revision_flow(tmp_path: Path,
                 "cluster": {"cluster_key": "fav:999", "total_domains": 4, "signal_classes": ["konten", "sertifikat"], "has_two_independent_classes": True, "members": []},
                 "cluster_claim": ["mirror-demo99.cfd"],
                 "payment_candidates": [{"metode": "Bank", "detail": "contoh"}],
-                "ai_summary": {"ai_used": ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"], "summary_id": "Portal slot Indonesia aktif.", "payment_notes": []},
+                "ai_summary": {"ai_used": ["deepseek/deepseek-v4.1-flash:uncensored via api.netraruntime.com"], "summary_id": "Portal slot Indonesia aktif.", "payment_notes": []},
                 "suggested_claims": ["EVID_BASIC", "KLASTER_SIG2", "KLASTER_3"],
                 "category_claim": "judol",
                 "baseline_status": {"dns_active": True, "a_records": "104.21.44.18", "http_status": 200, "checked_at": "2026-12-06T09:00:00+07:00"},
@@ -645,10 +650,22 @@ def test_hackathon_303_dossier_endpoints_quota_and_revision_flow(tmp_path: Path,
                     "seed_domain": "baru-tanpa-tiket.cfd",
                     "category_claim": "judol",
                     "selected_codes": ["ACT_TICKET"],
+                    "investigation": {"seed_domain": "baru-tanpa-tiket.cfd", "found_at": _fresh_found_at()},
                 },
             )
             assert bad_ref.status_code == 400
             assert "ref_id" in bad_ref.json()["detail"]
+
+            missing_found_at = client.post(
+                "/api/dossier/build",
+                json={
+                    "seed_domain": "tanpa-waktu.cfd",
+                    "selected_codes": ["EVID_ACTIVE"],
+                    "investigation": {"seed_domain": "tanpa-waktu.cfd"},
+                },
+            )
+            assert missing_found_at.status_code == 400
+            assert "found_at" in missing_found_at.json()["detail"]
 
             dropped_claim = client.post(
                 "/api/dossier/build",
@@ -670,12 +687,14 @@ def test_hackathon_303_dossier_endpoints_quota_and_revision_flow(tmp_path: Path,
                 "/api/dossier/build",
                 json={
                     "seed_domain": "same-channel.cfd",
-                    "selected_codes": ["ACT_MULTIRAIL"],
+                    "investigation": {"seed_domain": "same-channel.cfd", "found_at": _fresh_found_at()},
+                    "selected_codes": ["EVID_BASIC", "ACT_MULTIRAIL"],
                     "abuse_tickets": [
                         multirail_tickets[0],
                         {**multirail_tickets[1], "jalur": "Registrar abuse", "ticket_id": "reg-b"},
                     ],
                     "screenshots_b64": {
+                        "main__proof": _sample_evidence_image(),
                         "abuse_ticket_reg-a__sent": _sample_evidence_image(),
                         "abuse_ticket_reg-b__sent": _sample_evidence_image(),
                     },
@@ -688,9 +707,11 @@ def test_hackathon_303_dossier_endpoints_quota_and_revision_flow(tmp_path: Path,
                 "/api/dossier/build",
                 json={
                     "seed_domain": "multi-rail.cfd",
-                    "selected_codes": ["ACT_MULTIRAIL"],
+                    "investigation": {"seed_domain": "multi-rail.cfd", "found_at": _fresh_found_at()},
+                    "selected_codes": ["EVID_BASIC", "ACT_MULTIRAIL"],
                     "abuse_tickets": multirail_tickets,
                     "screenshots_b64": {
+                        "main__proof": _sample_evidence_image(),
                         "abuse_ticket_reg-a__sent": _sample_evidence_image(),
                         "abuse_ticket_host-a__reply": _sample_evidence_image(),
                     },
@@ -699,16 +720,40 @@ def test_hackathon_303_dossier_endpoints_quota_and_revision_flow(tmp_path: Path,
             assert multirail.status_code == 200
             multi_id = multirail.json()["data"]["submission_id"]
             multi_claims = client.get(f"/api/dossier/{multi_id}/claims.json").json()
-            assert multi_claims["found_at"] == ""
+            assert multi_claims["found_at"]
             assert multi_claims["ai_used"] == ["Tidak tercatat"]
             assert multi_claims["generated_at"]
+
+            ack = client.post(
+                "/api/dossier/build",
+                json={
+                    "seed_domain": "ack-reference.cfd",
+                    "investigation": {
+                        "seed_domain": "ack-reference.cfd",
+                        "found_at": _fresh_found_at(),
+                    },
+                    "selected_codes": ["EVID_BASIC", "ACT_ACK"],
+                    "abuse_tickets": [
+                        {"ticket_id": "reg-open", "jalur": "Abuse registrar", "ref_id": "REG-OPEN", "status": "Terkirim"},
+                        {"ticket_id": "host-reply", "jalur": "Abuse hosting", "ref_id": "HOST-REPLY", "status": "Dibalas"},
+                    ],
+                    "screenshots_b64": {
+                        "main__proof": _sample_evidence_image(),
+                        "abuse_ticket_host-reply__reply": _sample_evidence_image(),
+                    },
+                },
+            )
+            assert ack.status_code == 200
+            ack_id = ack.json()["data"]["submission_id"]
+            ack_claims = client.get(f"/api/dossier/{ack_id}/claims.json").json()["claims"]
+            assert next(item for item in ack_claims if item["item_code"] == "ACT_ACK")["ref_id"] == "HOST-REPLY"
 
             multi_revision = client.post(
                 "/api/dossier/build",
                 json={
                     "submission_id": multi_id,
                     "seed_domain": "multi-rail.cfd",
-                    "selected_codes": ["ACT_MULTIRAIL"],
+                    "selected_codes": ["EVID_BASIC", "ACT_MULTIRAIL"],
                     "abuse_tickets": [{**multirail_tickets[0], "status": "Dibalas"}],
                 },
             )

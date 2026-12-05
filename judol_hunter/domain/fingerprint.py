@@ -24,18 +24,7 @@ ITEM_CATALOG: dict[str, tuple[int, str, str]] = {
     "KLASTER_3": (3, "AUTO", ">=3 domain dengan >=2 kelas sinyal, dedup rapi"),
     "KLASTER_10": (3, "AUTO", ">=10 domain terverifikasi"),
     "KLASTER_DOSSIER": (3, "SEMI", "Timeline rotasi domain, peta jaringan, arsip lengkap"),
-    # A.3 Akses lebih dalam (read-only)
-    "DEEP_DIRLIST": (2, "AUTO", "Directory listing atau bucket CDN terbuka"),
-    "DEEP_SOURCEMAP": (2, "AUTO", "Sourcemap (.js.map) atau JS bundle terbaca"),
-    "DEEP_GIT": (3, "AUTO", ".git terbuka (config, HEAD)"),
-    "DEEP_LOG": (3, "AUTO", "Log viewer / laravel.log / telescope / horizon terbaca"),
-    "DEEP_ENV": (3, "AUTO", ".env terbuka, nama dan nilai variabel dilampirkan"),
-    "DEEP_PMA": (3, "SEMI", "phpMyAdmin/Adminer terbuka, dibaca saja"),
-    "DEEP_SQL": (3, "AUTO", "Backup .sql atau .zip terbaca"),
-    "DEEP_SOURCE": (3, "SEMI", "Source direkonstruksi dari .git, diarsipkan dengan hash"),
-    "DEEP_DATA": (4, "SEMI", "Isi data tabel terbaca"),
-    "DEEP_WRITE": (4, "SEMI", "Write access terbukti, before-after, sudah dikembalikan"),
-    # A.4 Uang dan legal
+    # A.3 Uang dan legal
     "LEGAL_CLAIM": (2, "AUTO", "Klaim lisensi, ToS, badge 18+, kontak resmi"),
     "LEGAL_INCONSISTENT": (3, "SEMI", "Inkonsistensi klaim terbukti (lisensi palsu / fiktif)"),
     "ADS_NETWORK": (3, "AUTO", "Ad network / AdSense / Meta Ad teridentifikasi"),
@@ -48,7 +37,7 @@ ITEM_CATALOG: dict[str, tuple[int, str, str]] = {
     "PAY_VA": (4, "AUTO", "Prefix VA menandakan payment gateway"),
     "PAY_MAP": (4, "SEMI", "Peta pembayaran lengkap: instrumen, PG, minimum, jam"),
     "PAY_DOSSIER": (4, "JURI", "Paket pembayaran siap kirim ke PG atau bank"),
-    # A.5 Tindakan terverifikasi (milestone: diambil tertinggi)
+    # A.4 Tindakan terverifikasi (milestone: diambil tertinggi)
     "ACT_TICKET": (3, "SEMI", "Laporan abuse terkirim dan punya nomor tiket"),
     "ACT_ADUAN": (3, "SEMI", "Aduan Komdigi/TrustPositif terkirim dan punya nomor aduan"),
     "ACT_ACK": (4, "SEMI", "Abuse desk membalas secara resmi"),
