@@ -26,7 +26,7 @@ SUPPORTED_EXTENSIONS = frozenset(
 _URL_COLUMN_NAMES = frozenset(
     {"url", "submit_url", "link", "links", "domain", "root_domain", "seed_domain", "host", "website", "canonical_key"}
 )
-_MAX_XML_ENTRY_BYTES = 25 * 1024 * 1024  # Guard against malformed/zip-bombed XLSX parts
+_MAX_XML_ENTRY_BYTES = 256 * 1024 * 1024  # 256 MB streaming cap for large XLSX sheets
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +53,67 @@ def _read_zip_xml_safely(zf: zipfile.ZipFile, member_name: str) -> bytes:
     return data
 
 
+def _iterparse_shared_strings(zf: zipfile.ZipFile, member_name: str) -> list[str]:
+    info = zf.getinfo(member_name)
+    if info.file_size > _MAX_XML_ENTRY_BYTES:
+        raise ValueError(f"Entry XML '{member_name}' terlalu besar ({info.file_size} bytes)")
+    shared: list[str] = []
+    with zf.open(info, "r") as stream:
+        for _, elem in ET.iterparse(stream, events=("end",)):
+            if _local_name(elem.tag) == "si":
+                parts = [child.text or "" for child in elem.iter() if _local_name(child.tag) == "t" and child.text]
+                shared.append("".join(parts))
+                elem.clear()
+    return shared
+
+
+def _iterparse_worksheet(
+    zf: zipfile.ZipFile,
+    sheet_name: str,
+    shared_strings: list[str],
+    rel_targets: dict[str, str],
+    seen_texts: list[str],
+) -> None:
+    info = zf.getinfo(sheet_name)
+    if info.file_size > _MAX_XML_ENTRY_BYTES:
+        raise ValueError(f"Entry XML '{sheet_name}' terlalu besar ({info.file_size} bytes)")
+    with zf.open(info, "r") as stream:
+        for _, elem in ET.iterparse(stream, events=("end",)):
+            lname = _local_name(elem.tag)
+            if lname == "c":
+                cell_type = elem.attrib.get("t", "")
+                if cell_type == "inlineStr":
+                    txt = "".join(t.text or "" for t in elem.iter() if _local_name(t.tag) == "t" and t.text)
+                    if txt:
+                        seen_texts.append(txt)
+                else:
+                    v_text = ""
+                    for child in elem:
+                        if _local_name(child.tag) == "v" and child.text is not None:
+                            v_text = child.text
+                            break
+                    if v_text:
+                        if cell_type == "s":
+                            try:
+                                idx = int(v_text)
+                                if 0 <= idx < len(shared_strings):
+                                    seen_texts.append(shared_strings[idx])
+                            except ValueError:
+                                pass
+                        else:
+                            seen_texts.append(v_text)
+                elem.clear()
+            elif lname == "hyperlink":
+                for attr_val in elem.attrib.values():
+                    if attr_val in rel_targets:
+                        seen_texts.append(rel_targets[attr_val])
+                    elif "." in attr_val:
+                        seen_texts.append(attr_val)
+                elem.clear()
+            elif lname == "row":
+                elem.clear()
+
+
 def _extract_from_xlsx(path: Path) -> list[RawExtractedCandidate]:
     """Read URLs from all worksheets and external hyperlinks in an OOXML .xlsx file without external deps."""
     items: list[RawExtractedCandidate] = []
@@ -60,14 +121,7 @@ def _extract_from_xlsx(path: Path) -> list[RawExtractedCandidate]:
 
     with zipfile.ZipFile(path, "r") as zf:
         names = set(zf.namelist())
-        shared_strings: list[str] = []
-        if "xl/sharedStrings.xml" in names:
-            ss_root = ET.fromstring(_read_zip_xml_safely(zf, "xl/sharedStrings.xml"))
-            for si in ss_root:
-                if _local_name(si.tag) != "si":
-                    continue
-                parts = [elem.text or "" for elem in si.iter() if _local_name(elem.tag) == "t" and elem.text]
-                shared_strings.append("".join(parts))
+        shared_strings = _iterparse_shared_strings(zf, "xl/sharedStrings.xml") if "xl/sharedStrings.xml" in names else []
 
         sheet_names = sorted(
             name for name in names if name.startswith("xl/worksheets/") and name.endswith(".xml")
@@ -88,40 +142,7 @@ def _extract_from_xlsx(path: Path) -> list[RawExtractedCandidate]:
                     if rid and target and (mode == "External" or "://" in target):
                         rel_targets[rid] = target
 
-            ws_root = ET.fromstring(_read_zip_xml_safely(zf, sheet_name))
-            for elem in ws_root.iter():
-                lname = _local_name(elem.tag)
-                if lname == "c":
-                    cell_type = elem.attrib.get("t", "")
-                    if cell_type == "inlineStr":
-                        txt = "".join(
-                            t.text or "" for t in elem.iter() if _local_name(t.tag) == "t" and t.text
-                        )
-                        if txt:
-                            seen_texts.append(txt)
-                    else:
-                        v_text = ""
-                        for child in elem:
-                            if _local_name(child.tag) == "v" and child.text is not None:
-                                v_text = child.text
-                                break
-                        if not v_text:
-                            continue
-                        if cell_type == "s":
-                            try:
-                                idx = int(v_text)
-                                if 0 <= idx < len(shared_strings):
-                                    seen_texts.append(shared_strings[idx])
-                            except ValueError:
-                                continue
-                        else:
-                            seen_texts.append(v_text)
-                elif lname == "hyperlink":
-                    for attr_val in elem.attrib.values():
-                        if attr_val in rel_targets:
-                            seen_texts.append(rel_targets[attr_val])
-                        elif "." in attr_val:
-                            seen_texts.append(attr_val)
+            _iterparse_worksheet(zf, sheet_name, shared_strings, rel_targets, seen_texts)
 
     for rel_url in seen_texts:
         for extracted in extract_urls_from_text(rel_url):
