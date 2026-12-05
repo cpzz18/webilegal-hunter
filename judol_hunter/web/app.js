@@ -15,6 +15,7 @@ const state = {
   itemCatalog: [],
   claimsChecklistInitialized: false,
   currentInvestigation: null,
+  activeImportedCluster: null,
   savedDossiers: [],
   envGuard: null,
   quotaStatus: null,
@@ -713,18 +714,58 @@ function wireEvents() {
 
   $("btn-scan-clusters").addEventListener("click", async () => {
     $("btn-scan-clusters").disabled = true;
-    $("cluster-scan-status").textContent = "Memindai favicon mmh3 & tracker kandidat...";
+    setClusterStatus("Memindai kandidat dari database…", "working");
     try {
       const res = await api("/api/clusters/scan", {
         method: "POST",
         body: JSON.stringify({ limit: 30 }),
       });
-      $("cluster-scan-status").textContent = `${res.scanned || 0} domain selesai dipindai.`;
+      setClusterStatus(`${res.scanned || 0} domain selesai dipindai.`, "success");
       renderClusterList(res.clusters || []);
     } catch (err) {
-      $("cluster-scan-status").textContent = `Gagal scan klaster: ${err.message}`;
+      setClusterStatus(`Gagal scan: ${err.message}`, "error");
     } finally {
       $("btn-scan-clusters").disabled = false;
+    }
+  });
+
+  $("btn-import-clusters").addEventListener("click", () => $("cluster-import-file").click());
+  $("cluster-import-file").addEventListener("change", async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    if (file.size > 9 * 1024 * 1024) {
+      setClusterStatus("File terlalu besar. Batas ukuran 9 MiB.", "error");
+      return;
+    }
+    $("btn-import-clusters").disabled = true;
+    setClusterStatus(`Membaca ${file.name}…`, "working");
+    try {
+      const contentB64 = await readFileAsBase64(file);
+      const result = await api("/api/clusters/import", {
+        method: "POST",
+        body: JSON.stringify({ filename: file.name, content_b64: contentB64 }),
+      });
+      setClusterStatus(`${result.cluster_count || 0} klaster tersimpan di database. Daftar import sebelumnya diganti.`, "success");
+      await loadClusters();
+    } catch (err) {
+      setClusterStatus(`Gagal import: ${err.message}`, "error");
+    } finally {
+      $("btn-import-clusters").disabled = false;
+    }
+  });
+
+  $("btn-reset-imported-clusters").addEventListener("click", async () => {
+    $("btn-reset-imported-clusters").disabled = true;
+    try {
+      const result = await api("/api/clusters/import", { method: "DELETE" });
+      state.activeImportedCluster = null;
+      setClusterStatus(`${result.cleared_clusters || 0} klaster import dihapus dari database.`, "success");
+      await loadClusters();
+    } catch (err) {
+      setClusterStatus(`Gagal menghapus import: ${err.message}`, "error");
+    } finally {
+      $("btn-reset-imported-clusters").disabled = false;
     }
   });
 
@@ -749,6 +790,7 @@ function wireEvents() {
     if (dom) runInvestigation(dom);
   });
 
+  $("investigation-test-mode").addEventListener("change", renderPreflightGuard);
   $("dossier-domain-input").addEventListener("input", () => {
     const currentSeed = state.currentInvestigation?.seed_domain || "";
     const typedSeed = $("dossier-domain-input").value.trim().toLowerCase();
@@ -759,6 +801,9 @@ function wireEvents() {
       const autoDestination = $("abuse-ticket-list [data-ticket-field='tujuan'][data-auto-filled='true']");
       if (autoDestination) autoDestination.value = "";
       $("dossier-inv-summary").textContent = "Domain berubah. Jalankan Investigasi untuk memperbarui bukti.";
+    }
+    if (state.activeImportedCluster && !state.activeImportedCluster.domains?.includes(typedSeed)) {
+      state.activeImportedCluster = null;
     }
     renderPreflightGuard();
   });
@@ -1159,6 +1204,9 @@ function renderPreflightGuard() {
   const blockers = [];
   const warnings = [];
 
+  if ($("investigation-test-mode").checked || state.currentInvestigation?.persist_db === false) {
+    blockers.push({ text: "Hasil Mode Uji bersifat read-only dan tidak dapat disimpan sebagai dossier." });
+  }
   if (!seedRaw || !seedRaw.includes(".") || /\s/.test(seedRaw)) {
     blockers.push({ text: "Seed domain kosong atau belum valid (contoh: contoh-slot123.xyz)." });
   }
@@ -1287,7 +1335,10 @@ function renderPreflightGuard() {
   }
   if (!rev && seedRaw) {
     const cleanSeed = seedRaw.replace(/^https?:\/\//, "").replace(/^www\./, "").split("/")[0];
-    const currClsKey = state.currentInvestigation?.cluster?.cluster_key || "";
+    const currClsKey =
+      state.currentInvestigation?.imported_cluster?.cluster_key ||
+      state.currentInvestigation?.cluster?.cluster_key ||
+      "";
     const conflict = state.savedDossiers.find(
       (d) =>
         d.seed_domain.toLowerCase() === cleanSeed ||
@@ -1377,6 +1428,8 @@ function renderClaimsChecklist(suggestedCodes = [], preserveCurrent = false) {
 function renderClusterList(items) {
   const box = $("cluster-list");
   box.textContent = "";
+  const importedItems = items.filter((item) => item.source === "imported");
+  $("btn-reset-imported-clusters").hidden = importedItems.length === 0;
   if (!items.length) {
     const empty = document.createElement("div");
     empty.className = "submeta";
@@ -1387,38 +1440,91 @@ function renderClusterList(items) {
   for (const c of items) {
     const row = document.createElement("div");
     row.className = "cluster-item";
+    if (c.source === "imported") row.classList.add("is-imported");
     const meta = document.createElement("div");
     meta.className = "cluster-item-meta";
+    if (c.source === "imported") {
+      const badge = document.createElement("span");
+      badge.className = "cluster-origin-badge";
+      badge.textContent = "File import · tersimpan di DB";
+      meta.appendChild(badge);
+    }
     const title = document.createElement("div");
     title.className = "cluster-item-title";
-    title.textContent = `${c.seed_domain} (${c.domain_count} domain)`;
+    title.textContent = c.source === "imported"
+      ? `${c.brand || c.label} (${c.domain_count} domain)`
+      : `${c.seed_domain} (${c.domain_count} domain)`;
     const sub = document.createElement("div");
     sub.className = "cluster-item-sub";
-    sub.textContent = `${c.label} | kelas: ${(c.signal_classes || []).join(", ") || "-"}`;
+    sub.textContent = c.source === "imported"
+      ? `Sheet ${c.sheet_name} · seed ${c.seed_domain}`
+      : `${c.label} | kelas: ${(c.signal_classes || []).join(", ") || "-"}`;
     meta.appendChild(title);
     meta.appendChild(sub);
 
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "btn-subtle btn-xs";
-    btn.textContent = "Investigasi";
-    btn.addEventListener("click", () => {
-      $("dossier-domain-input").value = c.seed_domain;
-      runInvestigation(c.seed_domain);
-    });
+    const actions = document.createElement("div");
+    actions.className = "cluster-item-actions";
+    let domainSelect = null;
+    if (c.source === "imported" && Array.isArray(c.domains)) {
+      domainSelect = document.createElement("select");
+      domainSelect.className = "cluster-member-select";
+      domainSelect.setAttribute("aria-label", `Pilih domain anggota ${c.brand}`);
+      for (const domain of c.domains) {
+        const option = document.createElement("option");
+        option.value = domain;
+        option.textContent = domain;
+        option.selected = domain === c.seed_domain;
+        domainSelect.appendChild(option);
+      }
+      btn.textContent = "Investigasi";
+      btn.addEventListener("click", () => {
+        const domain = domainSelect.value || c.seed_domain;
+        state.activeImportedCluster = c;
+        $("dossier-domain-input").value = domain;
+        $("investigation-test-mode").checked = false;
+        runInvestigation(domain, { clusterKey: c.cluster_key });
+      });
+      actions.appendChild(domainSelect);
+    } else {
+      btn.textContent = "Investigasi";
+      btn.addEventListener("click", () => {
+        $("dossier-domain-input").value = c.seed_domain;
+        $("investigation-test-mode").checked = false;
+        state.activeImportedCluster = null;
+        runInvestigation(c.seed_domain);
+      });
+    }
+    actions.appendChild(btn);
     row.appendChild(meta);
-    row.appendChild(btn);
+    row.appendChild(actions);
     box.appendChild(row);
   }
 }
 
-async function runInvestigation(domain) {
+function setClusterStatus(message, tone = "") {
+  const status = $("cluster-scan-status");
+  status.textContent = message;
+  status.dataset.tone = tone;
+}
+
+async function runInvestigation(domain, { clusterKey = "" } = {}) {
   $("btn-investigate-domain").disabled = true;
-  $("dossier-inv-summary").textContent = `Menginvestigasi ${domain} (DoH, RDAP, crt.sh, mmh3, deep read-only, AI Netra)...`;
+  if ($("investigation-test-mode").checked) {
+    state.currentInvestigation = { persist_db: false };
+    renderPreflightGuard();
+  }
+  $("dossier-inv-summary").textContent = `Menginvestigasi ${domain} (hanya domain yang dipilih)...`;
   try {
     const inv = await api("/api/dossier/investigate", {
       method: "POST",
-      body: JSON.stringify({ seed_domain: domain }),
+      body: JSON.stringify({
+        seed_domain: domain,
+        persist_db: !$("investigation-test-mode").checked,
+        cluster_key: clusterKey,
+      }),
     });
     state.currentInvestigation = inv;
     $("dossier-category-select").value = inv.category_claim || "judol";
@@ -1430,16 +1536,37 @@ async function runInvestigation(domain) {
       firstDestination.dataset.autoFilled = "true";
     }
     const cls = inv.cluster || {};
+    const scoreCodes = inv.estimated_valid_codes || inv.suggested_claims || [];
     $("dossier-inv-summary").textContent =
       `Selesai: HTTP ${inv.http_status} | IP ${inv.origin_ip || "-"} | mmh3 ${inv.favicon_mmh3 || 0} | ` +
       `Klaster ${cls.total_domains || 1} domain (${(cls.signal_classes || []).join(", ") || "-"}) | ` +
-      `Abuse: ${inv.rdap?.abuse_email || "-"}`;
+      `Skor ${inv.estimated_capped_points || 0}/20 poin (raw ${inv.estimated_raw_points || 0}) | ` +
+      `Lolos: ${scoreCodes.join(", ") || "-"} | Abuse: ${inv.rdap?.abuse_email || "-"}` +
+      (inv.imported_cluster
+        ? ` | Import ${inv.imported_cluster.brand}: ${inv.imported_cluster.member_count} anggota; peer tidak diprobe`
+        : "") +
+      (inv.persist_db === false ? " | [Tanpa Tulis DB]" : "");
     renderClaimsChecklist(inv.suggested_claims || []);
+    renderPreflightGuard();
   } catch (err) {
     $("dossier-inv-summary").textContent = `Gagal investigasi: ${err.message}`;
   } finally {
     $("btn-investigate-domain").disabled = false;
   }
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || "");
+      const comma = result.indexOf(",");
+      if (comma < 0) reject(new Error("Format data file tidak valid"));
+      else resolve(result.slice(comma + 1));
+    };
+    reader.onerror = () => reject(new Error("Gagal membaca file klaster"));
+    reader.readAsDataURL(file);
+  });
 }
 
 async function buildDossierPackage() {

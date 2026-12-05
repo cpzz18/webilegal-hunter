@@ -100,6 +100,29 @@ class DomainInvestigator:
         self._curl: curl_requests.AsyncSession | None = None
         self._curl_loop: asyncio.AbstractEventLoop | None = None
 
+    def load_imported_clusters(self, clusters: list[dict[str, Any]]) -> dict[str, Any]:
+        """Replace persisted imported cluster data and return the stored records."""
+        saved = self._repo.replace_imported_clusters(clusters)
+        imported = self.get_imported_clusters()
+        return {"cluster_count": saved, "clusters": imported}
+
+    def clear_imported_clusters(self) -> int:
+        """Delete all imported cluster data from persistent storage."""
+        return self._repo.delete_imported_clusters()
+
+    def get_imported_clusters(self) -> list[dict[str, Any]]:
+        """Load imported cluster metadata and members from persistent storage."""
+        return self._repo.list_imported_clusters()
+
+    def _find_imported_cluster(self, seed_domain: str, cluster_key_hint: str = "") -> dict[str, Any] | None:
+        clusters = self.get_imported_clusters()
+        if cluster_key_hint:
+            cluster = next((item for item in clusters if item.get("cluster_key") == cluster_key_hint), None)
+            if cluster and seed_domain in cluster.get("domains", []):
+                return cluster
+            return None
+        return next((item for item in clusters if seed_domain in item.get("domains", [])), None)
+
     def _get_http(self) -> httpx.AsyncClient:
         loop = asyncio.get_running_loop()
         if self._http is None or self._http_loop is not loop:
@@ -487,12 +510,20 @@ class DomainInvestigator:
             "weak_signal_only": weak_only,
         }
 
-    async def investigate_domain(self, target: str) -> dict[str, Any]:
+    async def investigate_domain(
+        self,
+        target: str,
+        *,
+        persist_db: bool = True,
+        cluster_key_hint: str = "",
+    ) -> dict[str, Any]:
         """Perform full read-only Hackathon 303 investigation on one normalized seed_domain."""
         seed = normalize_seed_domain(target)
         if not seed or is_protected_official(seed, ""):
             raise ValueError(f"Domain tidak valid atau dilindungi: {target!r}")
-
+        imported_cluster = self._find_imported_cluster(seed, cluster_key_hint)
+        if cluster_key_hint and imported_cluster is None:
+            raise ValueError("Domain bukan anggota klaster import yang dipilih")
         start_url = f"https://{seed}/"
         found_at = wib_now_iso()
         http_client = self._get_http()
@@ -557,15 +588,16 @@ class DomainInvestigator:
         server_hdr = home_res["headers"].get("server") or urlscan_arc.get("server") or ""
 
         # Store fingerprint into hunter.db to strengthen future cross-domain cluster discovery.
-        self._repo.upsert_domain_fingerprint(
-            root_domain=seed,
-            submit_url=final_url,
-            favicon_mmh3=fav_hash,
-            trackers=trackers["all_tracker_ids"],
-            san_domains=san_domains,
-            ns_pair=ns_pair,
-            origin_ip=origin_ip,
-        )
+        if persist_db:
+            self._repo.upsert_domain_fingerprint(
+                root_domain=seed,
+                submit_url=final_url,
+                favicon_mmh3=fav_hash,
+                trackers=trackers["all_tracker_ids"],
+                san_domains=san_domains,
+                ns_pair=ns_pair,
+                origin_ip=origin_ip,
+            )
 
         mirror_links = [
             url
@@ -616,6 +648,23 @@ class DomainInvestigator:
 
         investigation: dict[str, Any] = {
             "seed_domain": seed,
+            "persist_db": persist_db,
+            "investigation_mode": "standard" if persist_db else "read_only_test",
+            "imported_cluster": (
+                {
+                    "cluster_key": imported_cluster["cluster_key"],
+                    "brand": imported_cluster["brand"],
+                    "sheet_name": imported_cluster["sheet_name"],
+                    "source_filename": imported_cluster.get("source_filename", ""),
+                    "member_count": imported_cluster["domain_count"],
+                    "member_domains_sample": imported_cluster.get("sample_domains", [])[:30],
+                    "source": "imported",
+                    "members_independently_verified": False,
+                    "peer_probe_performed": False,
+                }
+                if imported_cluster is not None
+                else None
+            ),
             "target_url": final_url,
             "found_at": found_at,
             "http_status": int(home_res["status"] or 0),
@@ -677,6 +726,8 @@ class DomainInvestigator:
         score = calculate_cluster_score(investigation["suggested_claims"])
         investigation["estimated_raw_points"] = score.raw_points
         investigation["estimated_capped_points"] = score.capped_points
+        investigation["estimated_valid_codes"] = list(score.valid_codes)
+        investigation["estimated_dropped_codes"] = list(score.dropped_codes)
         return investigation
 
     async def scan_cluster_candidates(self, limit: int = 35) -> dict[str, Any]:
@@ -769,4 +820,5 @@ class DomainInvestigator:
             for g in groups.values()
         ]
         clusters.sort(key=lambda c: (len(c["signal_classes"]), c["domain_count"]), reverse=True)
-        return clusters[:40]
+        imported = self.get_imported_clusters()
+        return imported + clusters[:40]

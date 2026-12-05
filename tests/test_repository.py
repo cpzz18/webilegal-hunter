@@ -180,3 +180,50 @@ def test_notification_inbox_persists_with_timestamps_limit_and_read_state(tmp_pa
         assert all(item["is_read"] is True for item in repo.list_notifications(limit=20))
     finally:
         repo.close()
+
+
+def test_imported_clusters_and_members_persist_replace_and_delete(tmp_path: Path) -> None:
+    db_path = tmp_path / "imports.db"
+    repo = Repository(db_path)
+    cluster = {
+        "cluster_key": "import:team:brand",
+        "brand": "Brand A",
+        "sheet_name": "Klaster A",
+        "label": "Brand A (Klaster A)",
+        "seed_domain": "seed.example",
+        "source_filename": "team.csv",
+        "curated": True,
+        "domain_count": 2,
+        "domains": ["seed.example", "peer.example", "seed.example"],
+        "member_records": [
+            {"domain": "seed.example", "score": 90, "http_status": 200},
+            {"domain": "peer.example", "score": 80, "http_status": 200},
+        ],
+        "signal_classes": ["konten"],
+        "favicon_mmh3": 123,
+        "trackers": ["G-TEST"],
+    }
+    try:
+        assert repo.replace_imported_clusters([cluster]) == 1
+        stored = repo.list_imported_clusters()
+        assert len(stored) == 1
+        assert stored[0]["source"] == "imported"
+        assert stored[0]["persist_db"] is True
+        assert stored[0]["source_filename"] == "team.csv"
+        assert stored[0]["domains"] == ["seed.example", "peer.example"]
+        assert stored[0]["member_records"][1]["score"] == 80
+    finally:
+        repo.close()
+
+    restarted = Repository(db_path)
+    try:
+        assert len(restarted.list_imported_clusters()) == 1
+        replacement = {**cluster, "cluster_key": "import:replacement", "brand": "Replacement"}
+        assert restarted.replace_imported_clusters([replacement]) == 1
+        assert [item["cluster_key"] for item in restarted.list_imported_clusters()] == ["import:replacement"]
+        assert restarted.delete_imported_clusters() == 1
+        assert restarted.list_imported_clusters() == []
+        with restarted._read_conn() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM imported_cluster_members").fetchone()[0] == 0
+    finally:
+        restarted.close()

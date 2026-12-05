@@ -227,6 +227,32 @@ class Repository:
                 CREATE INDEX IF NOT EXISTS idx_fp_favicon
                     ON domain_fingerprints(favicon_mmh3) WHERE favicon_mmh3 != 0;
 
+                CREATE TABLE IF NOT EXISTS imported_clusters (
+                    cluster_key TEXT PRIMARY KEY,
+                    brand TEXT NOT NULL DEFAULT '',
+                    sheet_name TEXT NOT NULL DEFAULT '',
+                    label TEXT NOT NULL DEFAULT '',
+                    seed_domain TEXT NOT NULL DEFAULT '',
+                    source_filename TEXT NOT NULL DEFAULT '',
+                    curated INTEGER NOT NULL DEFAULT 0,
+                    domain_count INTEGER NOT NULL DEFAULT 0,
+                    signal_classes_json TEXT NOT NULL DEFAULT '[]',
+                    favicon_mmh3 INTEGER NOT NULL DEFAULT 0,
+                    trackers_json TEXT NOT NULL DEFAULT '[]',
+                    imported_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS imported_cluster_members (
+                    cluster_key TEXT NOT NULL REFERENCES imported_clusters(cluster_key) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    domain TEXT NOT NULL,
+                    member_json TEXT NOT NULL DEFAULT '{}',
+                    PRIMARY KEY(cluster_key, domain),
+                    UNIQUE(cluster_key, position)
+                );
+                CREATE INDEX IF NOT EXISTS idx_imported_cluster_members_domain
+                    ON imported_cluster_members(domain);
+
                 CREATE TABLE IF NOT EXISTS dossiers (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     submission_id TEXT UNIQUE NOT NULL,
@@ -1044,6 +1070,123 @@ class Repository:
                     }
                 )
             return out
+
+    def replace_imported_clusters(self, clusters: list[dict[str, Any]]) -> int:
+        """Atomically replace persisted imported clusters and their unverified member metadata."""
+        now = utc_now_iso()
+        saved = 0
+        with self._write_tx() as conn:
+            conn.execute("DELETE FROM imported_clusters")
+            for cluster in clusters:
+                cluster_key = str(cluster.get("cluster_key") or "").strip()[:128]
+                if not cluster_key:
+                    continue
+                domains = [
+                    str(domain).strip().lower()
+                    for domain in cluster.get("domains", [])
+                    if str(domain).strip()
+                ]
+                member_records = {
+                    str(member.get("domain") or "").strip().lower(): member
+                    for member in cluster.get("member_records", [])
+                    if isinstance(member, dict) and str(member.get("domain") or "").strip()
+                }
+                conn.execute(
+                    """
+                    INSERT INTO imported_clusters (
+                        cluster_key, brand, sheet_name, label, seed_domain, source_filename,
+                        curated, domain_count, signal_classes_json, favicon_mmh3, trackers_json, imported_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cluster_key,
+                        str(cluster.get("brand") or "")[:200],
+                        str(cluster.get("sheet_name") or "")[:200],
+                        str(cluster.get("label") or "")[:240],
+                        str(cluster.get("seed_domain") or "").lower()[:255],
+                        str(cluster.get("source_filename") or "")[:255],
+                        int(bool(cluster.get("curated"))),
+                        len(dict.fromkeys(domains)),
+                        json.dumps(cluster.get("signal_classes") or [], ensure_ascii=False),
+                        int(cluster.get("favicon_mmh3") or 0),
+                        json.dumps(cluster.get("trackers") or [], ensure_ascii=False),
+                        now,
+                    ),
+                )
+                for position, domain in enumerate(dict.fromkeys(domains)):
+                    conn.execute(
+                        "INSERT INTO imported_cluster_members (cluster_key, position, domain, member_json) VALUES (?, ?, ?, ?)",
+                        (
+                            cluster_key,
+                            position,
+                            domain,
+                            json.dumps(member_records.get(domain) or {"domain": domain}, ensure_ascii=False),
+                        ),
+                    )
+                saved += 1
+        return saved
+
+    def list_imported_clusters(self) -> list[dict[str, Any]]:
+        """Return persisted imported cluster metadata and member rows in import order."""
+        with self._read_conn() as conn:
+            clusters = conn.execute(
+                "SELECT * FROM imported_clusters ORDER BY imported_at DESC, rowid ASC"
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for row in clusters:
+                try:
+                    signal_classes = json.loads(row["signal_classes_json"] or "[]")
+                except ValueError:
+                    signal_classes = []
+                try:
+                    trackers = json.loads(row["trackers_json"] or "[]")
+                except ValueError:
+                    trackers = []
+                members = conn.execute(
+                    "SELECT domain, member_json FROM imported_cluster_members WHERE cluster_key = ? ORDER BY position",
+                    (row["cluster_key"],),
+                ).fetchall()
+                member_records: list[dict[str, Any]] = []
+                domains: list[str] = []
+                for member in members:
+                    domain = str(member["domain"])
+                    domains.append(domain)
+                    try:
+                        record = json.loads(member["member_json"] or "{}")
+                    except ValueError:
+                        record = {}
+                    if not isinstance(record, dict):
+                        record = {}
+                    member_records.append({**record, "domain": domain})
+                out.append(
+                    {
+                        "cluster_key": str(row["cluster_key"]),
+                        "brand": str(row["brand"]),
+                        "sheet_name": str(row["sheet_name"]),
+                        "label": str(row["label"]),
+                        "seed_domain": str(row["seed_domain"]),
+                        "source_filename": str(row["source_filename"]),
+                        "curated": bool(row["curated"]),
+                        "domain_count": len(domains),
+                        "domains": domains,
+                        "member_records": member_records,
+                        "sample_domains": domains[:8],
+                        "signal_classes": [str(x) for x in signal_classes] if isinstance(signal_classes, list) else [],
+                        "favicon_mmh3": int(row["favicon_mmh3"] or 0),
+                        "trackers": [str(x) for x in trackers] if isinstance(trackers, list) else [],
+                        "source": "imported",
+                        "persist_db": True,
+                        "imported_at": str(row["imported_at"]),
+                    }
+                )
+            return out
+
+    def delete_imported_clusters(self) -> int:
+        """Delete all imported cluster metadata; members cascade with their parent clusters."""
+        with self._write_tx() as conn:
+            count = int(conn.execute("SELECT COUNT(*) FROM imported_clusters").fetchone()[0])
+            conn.execute("DELETE FROM imported_clusters")
+            return count
 
     def next_submission_id(self) -> str:
         """Allocate next sequential SUB-XXXX submission identifier."""

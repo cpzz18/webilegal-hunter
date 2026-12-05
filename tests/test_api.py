@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -559,7 +560,7 @@ def test_hackathon_303_dossier_endpoints_quota_and_revision_flow(tmp_path: Path,
     try:
         app = create_app(cfg, repo=repo, sink=sink)
 
-        async def fake_investigate(domain: str):
+        async def fake_investigate(domain: str, *, persist_db: bool = True, cluster_key_hint: str = ""):
             return {
                 "seed_domain": "demo-slot99.cfd",
                 "target_url": "https://demo-slot99.cfd/",
@@ -610,6 +611,7 @@ def test_hackathon_303_dossier_endpoints_quota_and_revision_flow(tmp_path: Path,
             assert claims_dl.status_code == 200
             claims_obj = json.loads(claims_dl.text)
             assert claims_obj["claims"][-1]["ref_id"] == "TCK-901"
+            assert "imported_cluster" not in claims_obj
 
             pdf_dl = client.get(f"/api/dossier/{sub_id}/dossier.pdf")
             assert pdf_dl.status_code == 200
@@ -722,5 +724,130 @@ def test_hackathon_303_dossier_endpoints_quota_and_revision_flow(tmp_path: Path,
             listed = client.get("/api/dossiers").json()["data"]["items"]
             assert "claims_codes" in listed[0]
             assert "screenshot_slots" in listed[0]
+    finally:
+        repo.close()
+
+
+def test_cluster_import_persists_and_can_be_saved_to_dossier(tmp_path: Path, monkeypatch) -> None:
+    from datetime import datetime, timezone
+
+    db_path = tmp_path / "import.db"
+    cfg = Config(
+        db_path=db_path,
+        ready_csv_path=tmp_path / "ready.csv",
+        ready_txt_path=tmp_path / "ready.txt",
+        dossier_dir=tmp_path / "dossiers",
+    )
+    repo = Repository(db_path)
+    sink = ReadyFileSink(cfg.ready_csv_path, cfg.ready_txt_path)
+    calls: list[tuple[str, bool, str]] = []
+    try:
+        app = create_app(cfg, repo=repo, sink=sink)
+
+        async def fake_investigate(domain: str, *, persist_db: bool = True, cluster_key_hint: str = ""):
+            calls.append((domain, persist_db, cluster_key_hint))
+            imported = app.state.investigator.get_imported_clusters()[0]
+            return {
+                "seed_domain": domain,
+                "target_url": f"https://{domain}/",
+                "found_at": datetime.now(timezone.utc).isoformat(),
+                "persist_db": persist_db,
+                "investigation_mode": "standard" if persist_db else "read_only_test",
+                "imported_cluster": {
+                    "cluster_key": imported["cluster_key"],
+                    "brand": imported["brand"],
+                    "sheet_name": imported["sheet_name"],
+                    "source_filename": imported["source_filename"],
+                    "member_count": imported["domain_count"],
+                    "member_domains_sample": imported["sample_domains"],
+                    "members_independently_verified": False,
+                    "peer_probe_performed": False,
+                },
+                "cluster": {
+                    "cluster_key": f"seed:{domain}",
+                    "total_domains": 1,
+                    "signal_classes": [],
+                    "has_two_independent_classes": False,
+                    "members": [],
+                },
+                "cluster_claim": [],
+                "suggested_claims": ["EVID_ACTIVE"],
+                "category_claim": "judol",
+                "ai_summary": {"ai_used": [], "summary_id": "Ringkasan fixture"},
+            }
+
+        monkeypatch.setattr(app.state.investigator, "investigate_domain", fake_investigate)
+        csv_bytes = (
+            "main_domain,brand_klaster,skor_ilegal,status_http\n"
+            "bola88alpha.com,BOLA88,95,200\n"
+            "bola88beta.com,BOLA88,90,200\n"
+        ).encode()
+        with TestClient(app) as client:
+            imported_resp = client.post(
+                "/api/clusters/import",
+                json={
+                    "filename": "team.csv",
+                    "content_b64": base64.b64encode(csv_bytes).decode("ascii"),
+                },
+            )
+            assert imported_resp.status_code == 200
+            cluster = imported_resp.json()["data"]["clusters"][0]
+            assert cluster["domain_count"] == 2
+            assert cluster["source_filename"] == "team.csv"
+            listed = client.get("/api/clusters").json()["data"]["items"]
+            assert listed[0]["source"] == "imported"
+            assert listed[0]["domains"] == ["bola88alpha.com", "bola88beta.com"]
+
+            restarted_repo = Repository(db_path)
+            try:
+                assert restarted_repo.list_imported_clusters()[0]["cluster_key"] == cluster["cluster_key"]
+                assert len(restarted_repo.list_imported_clusters()[0]["member_records"]) == 2
+            finally:
+                restarted_repo.close()
+
+            investigate = client.post(
+                "/api/dossier/investigate",
+                json={
+                    "seed_domain": "bola88alpha.com",
+                    "persist_db": True,
+                    "cluster_key": cluster["cluster_key"],
+                },
+            )
+            assert investigate.status_code == 200
+            inv = investigate.json()["data"]
+            assert calls == [("bola88alpha.com", True, cluster["cluster_key"])]
+            assert inv["persist_db"] is True
+            assert inv["imported_cluster"]["members_independently_verified"] is False
+            assert inv["imported_cluster"]["peer_probe_performed"] is False
+
+            built = client.post(
+                "/api/dossier/build",
+                json={
+                    "seed_domain": "bola88alpha.com",
+                    "selected_codes": ["EVID_ACTIVE"],
+                    "investigation": inv,
+                },
+            )
+            assert built.status_code == 200, built.text
+            sub_id = built.json()["data"]["submission_id"]
+            dossier = repo.get_dossier(sub_id)
+            assert dossier is not None
+            assert dossier["cluster_key"] == cluster["cluster_key"]
+            assert dossier["claims_payload"]["imported_cluster"]["source_filename"] == "team.csv"
+            assert dossier["claims_payload"]["imported_cluster"]["members_independently_verified"] is False
+            pdf_text = Path(dossier["pdf_path"]).read_bytes()
+            assert pdf_text.startswith(b"%PDF")
+            claims = client.get(f"/api/dossier/{sub_id}/claims.json").json()
+            assert claims["imported_cluster"]["member_count"] == 2
+
+            cleared = client.delete("/api/clusters/import")
+            assert cleared.status_code == 200
+            assert cleared.json()["data"]["cleared_clusters"] == 1
+            assert client.get("/api/clusters").json()["data"]["items"] == []
+
+        with sqlite3.connect(db_path) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM imported_clusters").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM imported_cluster_members").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM dossiers").fetchone()[0] == 1
     finally:
         repo.close()

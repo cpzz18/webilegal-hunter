@@ -6,6 +6,7 @@ import asyncio
 import base64
 import io
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -68,6 +69,105 @@ def test_investigator_deep_probe_rejects_soft_404_and_confirms_real_exposure(tmp
         repo.close()
 
 
+def test_imported_cluster_investigation_persists_selected_domain_without_peer_probes(tmp_path: Path, monkeypatch) -> None:
+    db_path = tmp_path / "imported.db"
+    repo = Repository(db_path)
+    ai = MultiProviderAIJudge(())
+    inv = DomainInvestigator(repo=repo, ai_judge=ai)
+    imported_cluster = {
+        "cluster_key": "import:team:bola88",
+        "brand": "BOLA88",
+        "sheet_name": "Klaster_BOLA88",
+        "domain_count": 2,
+        "domains": ["bola88alpha.com", "bola88beta.com"],
+    }
+    inv.load_imported_clusters([imported_cluster])
+
+    async def fake_resolve(*args, **kwargs):
+        return ["104.18.1.1"], ""
+
+    async def fake_records(_client, _hostname, qtype, _proxy_url=""):
+        return ["ns1.example.net", "ns2.example.net"] if qtype == "NS" else []
+
+    async def fake_empty(*args, **kwargs):
+        return {}
+
+    async def fake_rdap(*args, **kwargs):
+        return {"registrar": "", "abuse_email": "", "created_at": "", "updated_at": ""}
+
+    async def fake_sans(*args, **kwargs):
+        return []
+
+    async def fake_page(url: str, doh_url: str = "", max_bytes: int = 262_144):
+        if url.endswith("/"):
+            body = "<html><head><title>Test</title></head><body>Read-only fixture</body></html>"
+            return {
+                "ok": True,
+                "status": 200,
+                "final_url": url,
+                "headers": {"content-type": "text/html"},
+                "bytes": body.encode(),
+                "text": body,
+                "error": "",
+            }
+        return {"ok": True, "status": 404, "final_url": url, "headers": {}, "bytes": b"", "text": "", "error": ""}
+
+    async def fake_favicon(*args, **kwargs):
+        return 0
+
+    async def fake_deep(*args, **kwargs):
+        return {"checks": [], "confirmed_codes": []}
+
+    async def fake_summary(_investigation):
+        return {"summary_id": "", "category_suggestion": "tidak_yakin"}
+
+    monkeypatch.setattr("judol_hunter.services.investigator.resolve_doh_with_endpoint", fake_resolve)
+    monkeypatch.setattr("judol_hunter.services.investigator._query_doh_records", fake_records)
+    monkeypatch.setattr(inv, "_fetch_rdap", fake_rdap)
+    monkeypatch.setattr(inv, "_fetch_crtsh_sans", fake_sans)
+    monkeypatch.setattr(inv, "_fetch_urlscan_archive", fake_empty)
+    monkeypatch.setattr(inv, "_fetch_page", fake_page)
+    monkeypatch.setattr(inv, "_fetch_favicon_hash", fake_favicon)
+    monkeypatch.setattr(inv, "_probe_deep_readonly", fake_deep)
+    monkeypatch.setattr(ai, "summarize_investigation_with_ai", fake_summary)
+
+    async def investigate_both():
+        imported_result = await inv.investigate_domain(
+            "bola88alpha.com",
+            persist_db=True,
+            cluster_key_hint=imported_cluster["cluster_key"],
+        )
+        manual_result = await inv.investigate_domain("manual-read-only.com", persist_db=False)
+        return imported_result, manual_result
+
+    try:
+        result, manual_result = asyncio.run(investigate_both())
+        assert result["persist_db"] is True
+        assert result["investigation_mode"] == "standard"
+        assert result["imported_cluster"]["peer_probe_performed"] is False
+        assert result["imported_cluster"]["members_independently_verified"] is False
+        assert result["imported_cluster"]["member_count"] == 2
+        assert result["imported_cluster"]["member_domains_sample"] == ["bola88alpha.com", "bola88beta.com"]
+        assert manual_result["persist_db"] is False
+        assert manual_result["imported_cluster"] is None
+        with sqlite3.connect(db_path) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM candidates").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM domain_fingerprints").fetchone()[0] == 1
+            assert conn.execute("SELECT COUNT(*) FROM dossiers").fetchone()[0] == 0
+        restarted_repo = Repository(db_path)
+        try:
+            persisted = restarted_repo.list_imported_clusters()
+            assert len(persisted) == 1
+            assert persisted[0]["cluster_key"] == imported_cluster["cluster_key"]
+            assert persisted[0]["domains"] == imported_cluster["domains"]
+        finally:
+            restarted_repo.close()
+    finally:
+        asyncio.run(inv.aclose())
+        asyncio.run(ai.aclose())
+        repo.close()
+
+
 def test_dossier_builder_produces_text_layer_pdf_with_exact_evidence_pages(tmp_path: Path) -> None:
     cfg = Config(
         db_path=tmp_path / "d.db",
@@ -120,6 +220,15 @@ def test_dossier_builder_produces_text_layer_pdf_with_exact_evidence_pages(tmp_p
             "members": [{"domain": "slot123-login.com", "classes": ["konten", "sertifikat"], "signals": ["Favicon", "SAN"]}],
         },
         "cluster_claim": ["slot123-login.com", "slot123-rtp.net"],
+        "imported_cluster": {
+            "cluster_key": "import:team:bola88",
+            "brand": "BOLA88",
+            "sheet_name": "Klaster_BOLA88",
+            "source_filename": "team.xlsx",
+            "member_count": 2,
+            "member_domains_sample": ["contoh-slot123.xyz", "slot123-login.com"],
+            "members_independently_verified": False,
+        },
         "deep_probes": {
             "checks": [{"target": "/.env", "kind": "DEEP_ENV", "status": 200, "confirmed": True, "excerpt": "APP_ENV=production\nDB_DATABASE=slot123"}],
             "confirmed_codes": ["DEEP_ENV"],
@@ -166,12 +275,17 @@ def test_dossier_builder_produces_text_layer_pdf_with_exact_evidence_pages(tmp_p
     assert claims_data["submission_id"] == "SUB-000123"
     assert claims_data["seed_domain"] == "contoh-slot123.xyz"
     assert claims_data["ai_used"] == ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"]
+    assert claims_data["imported_cluster"]["cluster_key"] == "import:team:bola88"
+    assert claims_data["imported_cluster"]["members_independently_verified"] is False
     assert pkg["capped_points"] == 20  # raw 1+2+2+3+4+3+3+3 = 21 -> capped to 20
 
     # Verify real PDF text layer and exact alignment between claims[].evidence_page and PDF pages!
     reader = PdfReader(str(pdf_path))
     assert "HACKATHON 303" in reader.pages[0].extract_text()
     assert "SUB-000123" in reader.pages[1].extract_text()
+    pdf_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    assert "team.xlsx" in pdf_text
+    assert "belum diverifikasi" in pdf_text
 
     expected_markers = {
         "EVID_BASIC": "Bukti Situs Aktif",

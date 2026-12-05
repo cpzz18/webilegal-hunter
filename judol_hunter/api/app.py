@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import logging
+import zipfile
+import zlib
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
+from xml.etree import ElementTree
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -18,6 +23,7 @@ from judol_hunter.domain.canonical import extract_urls_from_text, normalize_url
 from judol_hunter.domain.dossier_guard import evaluate_dossier_guard
 from judol_hunter.domain.fingerprint import ITEM_CATALOG, calculate_cluster_score, normalize_seed_domain
 from judol_hunter.services.ai_judge import MultiProviderAIJudge
+from judol_hunter.services.cluster_importer import parse_clusters_from_bytes
 from judol_hunter.services.collectors import ingest_text_blob
 from judol_hunter.services.coordinator import WorkerCoordinator
 from judol_hunter.services.dossier_builder import DossierBuilder
@@ -29,6 +35,7 @@ from judol_hunter.storage.repository import Repository
 logger = logging.getLogger("judol_hunter.app")
 _WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 _WEB_INDEX = _WEB_DIR / "index.html"
+_MAX_CLUSTER_IMPORT_BYTES = 9 * 1024 * 1024
 
 
 class SeedDropRequest(BaseModel):
@@ -69,6 +76,13 @@ class ClusterScanRequest(BaseModel):
 
 class InvestigateRequest(BaseModel):
     seed_domain: str = Field(min_length=3, max_length=255)
+    persist_db: bool = True
+    cluster_key: str = Field(default="", max_length=128)
+
+
+class ClusterImportRequest(BaseModel):
+    filename: str = Field(min_length=1, max_length=255)
+    content_b64: str = Field(min_length=4, max_length=12 * 1024 * 1024)
 
 
 class AbuseTicketInput(BaseModel):
@@ -349,6 +363,33 @@ def create_app(
         clusters = await asyncio.to_thread(investigator.list_clusters)
         return _envelope({"items": clusters})
 
+    @app.post("/api/clusters/import")
+    async def import_clusters(payload: ClusterImportRequest) -> dict[str, Any]:
+        filename = Path(payload.filename.replace("\\", "/")).name
+        if Path(filename).suffix.lower() not in {".xlsx", ".csv", ".tsv", ".txt", ".json"}:
+            raise HTTPException(status_code=400, detail="Format harus .xlsx, .csv, .tsv, .txt, atau .json")
+        try:
+            raw_bytes = base64.b64decode(payload.content_b64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="content_b64 tidak valid") from exc
+        if len(raw_bytes) > _MAX_CLUSTER_IMPORT_BYTES:
+            raise HTTPException(status_code=413, detail="Ukuran file import melebihi 9 MiB")
+        try:
+            clusters = await asyncio.to_thread(parse_clusters_from_bytes, filename, raw_bytes)
+        except (ValueError, zipfile.BadZipFile, ElementTree.ParseError, zlib.error, NotImplementedError) as exc:
+            raise HTTPException(status_code=400, detail=f"File klaster tidak dapat dibaca: {exc}") from exc
+        if not clusters:
+            raise HTTPException(status_code=422, detail="Tidak ada klaster/domain valid yang ditemukan")
+        for cluster in clusters:
+            cluster["source_filename"] = filename
+        imported = await asyncio.to_thread(investigator.load_imported_clusters, clusters)
+        return _envelope(imported, message=f"{imported['cluster_count']} klaster tersimpan di database")
+
+    @app.delete("/api/clusters/import")
+    async def clear_imported_clusters() -> dict[str, Any]:
+        cleared = await asyncio.to_thread(investigator.clear_imported_clusters)
+        return _envelope({"cleared_clusters": cleared}, message="Klaster import dan anggotanya dihapus dari database")
+
     @app.post("/api/clusters/scan")
     async def scan_clusters(payload: ClusterScanRequest | None = None) -> dict[str, Any]:
         req = payload or ClusterScanRequest()
@@ -358,13 +399,30 @@ def create_app(
     @app.post("/api/dossier/investigate")
     async def investigate_target(payload: InvestigateRequest) -> dict[str, Any]:
         try:
-            res = await investigator.investigate_domain(payload.seed_domain)
+            seed = normalize_seed_domain(payload.seed_domain)
+            matching_import = next(
+                (cluster for cluster in investigator.get_imported_clusters() if seed in cluster.get("domains", [])),
+                None,
+            )
+            if payload.cluster_key and (
+                matching_import is None or matching_import.get("cluster_key") != payload.cluster_key
+            ):
+                raise ValueError("Domain bukan anggota klaster import yang dipilih")
+            cluster_key_hint = str(matching_import["cluster_key"]) if matching_import else ""
+            persist_db = payload.persist_db
+            res = await investigator.investigate_domain(
+                payload.seed_domain,
+                persist_db=persist_db,
+                cluster_key_hint=cluster_key_hint,
+            )
             return _envelope(res, message=f"Investigasi {res['seed_domain']} selesai")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/dossier/build")
     async def build_dossier(payload: DossierBuildRequest) -> dict[str, Any]:
+        if payload.investigation.get("persist_db") is False:
+            raise HTTPException(status_code=400, detail="Dossier tidak dapat disimpan dari hasil Mode Uji tanpa DB")
         existing = (
             await asyncio.to_thread(db_repo.get_dossier, payload.submission_id.strip())
             if payload.submission_id.strip()
@@ -424,7 +482,11 @@ def create_app(
             else []
         )
         clean_seed_for_check = normalize_seed_domain(inv.get("seed_domain") or payload.seed_domain) or payload.seed_domain
-        cluster_key_for_check = str((inv.get("cluster") or {}).get("cluster_key") or "")
+        cluster_key_for_check = str(
+            (inv.get("imported_cluster") or {}).get("cluster_key")
+            or (inv.get("cluster") or {}).get("cluster_key")
+            or ""
+        )
         conflict = (
             None
             if existing is not None
@@ -467,7 +529,11 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        cluster_key = str((inv.get("cluster") or {}).get("cluster_key") or built["seed_domain"])
+        cluster_key = str(
+            (inv.get("imported_cluster") or {}).get("cluster_key")
+            or (inv.get("cluster") or {}).get("cluster_key")
+            or built["seed_domain"]
+        )
         await asyncio.to_thread(
             db_repo.save_dossier,
             submission_id=sub_id,

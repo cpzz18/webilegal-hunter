@@ -165,9 +165,15 @@
           <div class="dossier-col">
             <div class="sec-head">
               <h3 class="sec-subtitle">Cluster Finder (Lintas Sinyal)</h3>
-              <button id="btn-scan-clusters" class="btn-subtle btn-xs" type="button">Scan klaster</button>
+              <div class="cluster-import-actions">
+                <input id="cluster-import-file" type="file" accept=".xlsx,.csv,.tsv,.txt,.json" hidden />
+                <button id="btn-import-clusters" class="btn-subtle btn-xs btn-import" type="button">Pilih file</button>
+                <button id="btn-scan-clusters" class="btn-subtle btn-xs" type="button">Scan DB</button>
+                <button id="btn-reset-imported-clusters" class="btn-subtle btn-xs" type="button" hidden>Hapus import</button>
+              </div>
             </div>
-            <div id="cluster-scan-status" class="submeta" style="margin-bottom:8px"></div>
+            <div class="cluster-import-hint">XLSX, CSV, TSV, TXT, atau JSON · maks. 9 MiB · klaster disimpan di database; import baru mengganti daftar import sebelumnya</div>
+            <div id="cluster-scan-status" class="cluster-status" role="status" aria-live="polite"></div>
             <div id="cluster-list" class="cluster-list">
               <div class="submeta">Klik "Scan klaster" untuk mengelompokkan domain aktif di hunter.db.</div>
             </div>
@@ -190,6 +196,10 @@
               <input id="dossier-domain-input" type="text" placeholder="contoh-slot123.xyz" aria-label="Seed domain untuk diinvestigasi" />
               <button id="btn-investigate-domain" class="btn-primary btn-xs" type="button">Investigasi</button>
             </div>
+            <label class="test-mode-control" for="investigation-test-mode">
+              <input id="investigation-test-mode" type="checkbox" />
+              Mode uji (jangan simpan hasil investigasi ke DB)
+            </label>
             <div id="dossier-inv-summary" class="submeta" style="margin-top:8px">Pilih klaster di kiri atau masukkan seed domain untuk draf bukti otomatis.</div>
 
             <div class="dossier-form-grid" style="margin-top:10px">

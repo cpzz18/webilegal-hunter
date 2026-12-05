@@ -279,6 +279,23 @@ def _render_evidence_sections(
         pdf.set_font("Helvetica", "I", 8)
         pdf.multi_cell(180, 4, "Catatan metodologis: NS pair / IP bersama hanya dicatat sebagai penguat, bukan bukti klaster tunggal.", new_x="LMARGIN", new_y="NEXT")
 
+    imported = investigation.get("imported_cluster") or {}
+    if imported:
+        pdf.set_font("Helvetica", "B", 9)
+        pdf.cell(180, 5, "Konteks klaster dari berkas import:", new_x="LMARGIN", new_y="NEXT")
+        pdf.kv_table(
+            [
+                ("Cluster import", str(imported.get("cluster_key") or "-")),
+                ("Sumber file / sheet", f"{imported.get('source_filename') or '-'} / {imported.get('sheet_name') or '-'}"),
+                ("Brand / label", str(imported.get("brand") or "-")),
+                ("Anggota tercantum", str(imported.get("member_count") or 0)),
+                ("Status verifikasi", "Anggota lain belum diverifikasi secara independen; tidak dihitung sebagai bukti klaim."),
+            ]
+        )
+        imported_sample = [str(d) for d in imported.get("member_domains_sample") or [] if str(d).strip()]
+        if imported_sample:
+            pdf.code_block("Domain dari file (konteks, belum diverifikasi):\n" + "\n".join(imported_sample[:30]), font_size=7)
+
     # --- Section 5: Instrumen Pembayaran ---
     pdf.add_page()
     _mark(("PAY_BANK", "PAY_EWALLET", "PAY_QRIS", "PAY_VA", "PAY_MAP", "PAY_DOSSIER"))
@@ -424,7 +441,10 @@ def _build_pdf_document(
             ("Seed Domain", seed),
             ("Kategori Klaim", clean_cat),
             ("Waktu Temuan", str(claims_payload["found_at"])),
-            ("Klaster", f"{(investigation.get('cluster') or {}).get('cluster_key', '-')} ({len(claims_payload['cluster_claim']) + 1} domain)"),
+            (
+                "Klaster",
+                f"{(investigation.get('imported_cluster') or investigation.get('cluster') or {}).get('cluster_key', '-')} ({len(claims_payload['cluster_claim']) + 1} domain terverifikasi)",
+            ),
             ("AI Wajib", ", ".join(claims_payload["ai_used"])),
         ]
     )
@@ -575,7 +595,21 @@ class DossierBuilder:
                 if code.startswith("ACT_") and best_ref_id:
                     entry["ref_id"] = best_ref_id
                 entries.append(entry)
-            return {
+            imported = investigation.get("imported_cluster") or None
+            imported_provenance = None
+            if imported:
+                imported_provenance = {
+                    "cluster_key": str(imported.get("cluster_key") or ""),
+                    "brand": str(imported.get("brand") or ""),
+                    "sheet_name": str(imported.get("sheet_name") or ""),
+                    "source_filename": str(imported.get("source_filename") or ""),
+                    "member_count": int(imported.get("member_count") or 0),
+                    "member_domains_sample": [
+                        str(domain) for domain in imported.get("member_domains_sample") or [] if str(domain).strip()
+                    ][:30],
+                    "members_independently_verified": False,
+                }
+            payload = {
                 "submission_id": submission_id,
                 "team": self._cfg.team_name,
                 "seed_domain": seed,
@@ -588,6 +622,9 @@ class DossierBuilder:
                 "ai_used": ai_used_list,
                 "contact": self._cfg.team_contact or "ketua@example.com",
             }
+            if imported_provenance is not None:
+                payload["imported_cluster"] = imported_provenance
+            return payload
 
         # Multi-pass convergence (max 3 passes) so evidence_page matches physical pages identically.
         page_map: dict[str, int] = {code: 10 for code in valid_codes}
